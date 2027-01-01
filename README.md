@@ -44,7 +44,6 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["nats", "tls"], source: .Blood, caps: [.Fs] }
         Grant { via: ["nats", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }
