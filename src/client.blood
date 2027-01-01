@@ -631,6 +631,7 @@ pub linear struct Client {
     active_sids: Vec<str>,
     queued: Vec<Message>,
     queued_bytes: u64,
+    async_error: Option<str> = .None,
     io_timeout_ns: u64,
 }
 
@@ -1078,15 +1079,21 @@ priv fn Client.write_all(mut c: Client, bytes: [u8]) needs { std.sys.Net, std.sy
         return
     }
     let deadline_ns = saturating_add_u64(std.sys.Clock.now(), c.io_timeout_ns)
+    c.write_until(bytes, deadline_ns)?
+}
+
+priv fn Client.write_until(mut c: Client, bytes: [u8], deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
     let taken = std.mem.replace<Option<Transport>>(mut c.transport, .None)
     let .Some(t) = move taken else { fail NatsError.Closed }
     let (next_t, res) = transport_write_all(move t, mut c.poller, bytes, deadline_ns)
+    // The peer may have consumed a partial frame. Never send another command
+    // (including request cleanup) on this byte stream after a failed write.
+    if res is .Err(e) {
+        transport_close(move next_t)
+        fail e
+    }
     let prev = std.mem.replace<Option<Transport>>(mut c.transport, .Some(move next_t))
     close_opt_transport(move prev)
-    match res {
-        .Ok(()) => {},
-        .Err(e) => fail e,
-    }
 }
 
 priv fn Client.read_next_frame_until(
@@ -1179,10 +1186,17 @@ priv fn Client.wait_for_pong(mut c: Client) needs { std.sys.Net, std.sys.Poll, s
     }
 }
 
+// -ERR has no subscription or request ID. Keep the first outstanding error
+// for explicit retrieval or the next connection-wide ping / next_msg call.
+pub fn Client.take_async_error(mut c: Client) -> Option<str> {
+    std.mem.replace(mut c.async_error, .None)
+}
+
 pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
     let ping = encode_ping()
     c.write_all(ping.view_of())?
     c.wait_for_pong()?
+    if c.take_async_error() is .Some(message) { fail NatsError.Server { message } }
 }
 
 pub fn Client.new_inbox(mut c: Client) -> str {
@@ -1233,6 +1247,7 @@ pub fn Client.unsubscribe(
 }
 
 pub fn Client.next_msg(mut c: Client) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    if c.take_async_error() is .Some(message) { fail NatsError.Server { message } }
     while !c.queued.is_empty() {
         let m = pop_front_msg(mut c.queued)
         let sz = message_approx_bytes(m)
@@ -1311,7 +1326,9 @@ pub fn Client.next_msg_for_sid_timeout(
                 c.decoder.set_max_payload(info.max_payload)
                 c.info = info
             },
-            .Err(msg) => fail NatsError.Server { message: msg },
+            .Err(msg) => {
+                if c.async_error is .None { c.async_error = .Some(msg) }
+            },
         }
     }
     fail NatsError.Closed
@@ -1523,4 +1540,27 @@ test "parse_auth supports user/password, token, and bare secret" {
         _ => ?,
     }
     assert !empty
+}
+
+test "live request ignores uncorrelated -ERR and failed write retires transport" {
+    provide { std.sys.Host, tls.Unaudited } {
+        if std.sys.Env.var("NATS_LIVE_TEST") != .Some("1") { return }
+        let url = std.sys.Env.var("NATS_URL") ?? "nats://127.0.0.1:4222"
+        let c = Client.connect(url)?
+        defer c.close()
+        c.decoder.push(std.bytes.of_str("-ERR 'earlier publish'\r\n").view_of())
+        let _ = c.request("$$JS.API.INFO", Vec.new<Header>(), Vec.new<u8>().view_of())?
+        assert c.take_async_error() == .Some("'earlier publish'")
+        assert c.take_async_error() is .None
+        let failed = try { c.write_until(encode_ping().view_of(), 0u64)?; false } catch {
+            NatsError.Timeout => true,
+            e => fail e,
+        }
+        assert failed
+        let closed = try { c.ping()?; false } catch {
+            NatsError.Closed => true,
+            e => fail e,
+        }
+        assert closed
+    }
 }

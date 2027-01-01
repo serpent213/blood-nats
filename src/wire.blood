@@ -201,74 +201,6 @@ pub fn encode_headers(headers: Vec<Header>) -> std.bytes.Bytes fails { NatsError
     out
 }
 
-pub fn decode_headers(raw: [u8]) -> ParsedHeaders fails { NatsError } {
-    let text = try { std.text.from_utf8_slice(raw)? } catch {
-        std.Malformed { .. } => fail NatsError.Protocol { message: "non-UTF8 NATS headers" },
-    }
-    let lines = text.split("\r\n")
-    if lines.len() == 0u64 {
-        fail NatsError.Protocol { message: "empty NATS header block" }
-    }
-    let first = lines[0u64].trim()
-    if !first.starts_with("NATS/1.0") {
-        fail NatsError.Protocol { message: "unexpected NATS header preamble: ${first}" }
-    }
-    let status: Option<u64> = .None
-    let description: Option<str> = .None
-    if first.len() > 8u64 {
-        let rest_view: view str = first[8u64..first.len()]
-        let rest = rest_view.to_owned().trim()
-        if !rest.is_empty() {
-            let code_str = ""
-            let desc_str: Option<str> = .None
-            let found_sp: Option<u64> = try { .Some(rest.find(" ")?) } catch { NotFound => .None }
-            match found_sp {
-                .Some(idx) => {
-                    let c_view: view str = rest[0u64..idx]
-                    code_str = c_view.to_owned()
-                    let d_view: view str = rest[(idx + 1u64)..rest.len()]
-                    let d = d_view.to_owned().trim()
-                    if !d.is_empty() {
-                        desc_str = .Some(d)
-                    }
-                },
-                .None => {
-                    code_str = rest
-                },
-            }
-            let code = try { std.num.parse_u64(code_str)? } catch {
-                std.Malformed { .. } => fail NatsError.Protocol { message: "invalid NATS status code: ${code_str}" },
-                std.Overflow { .. } => fail NatsError.Protocol { message: "overflow NATS status code: ${code_str}" },
-            }
-            status = .Some(code)
-            description = desc_str
-        }
-    }
-    let headers = Vec.new<Header>()
-    let i: u64 = 1u64
-    while i < lines.len() {
-        let line = lines[i]
-        if !line.is_empty() {
-            let colon: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound => .None }
-            match colon {
-                .Some(idx) => {
-                    let k_view: view str = line[0u64..idx]
-                    let v_view: view str = line[(idx + 1u64)..line.len()]
-                    headers.push(Header {
-                        name: k_view.to_owned().trim(),
-                        value: v_view.to_owned().trim(),
-                    })
-                },
-                .None => {
-                    fail NatsError.Protocol { message: "malformed NATS header line: ${line}" }
-                },
-            }
-        }
-        i = i + 1u64
-    }
-    ParsedHeaders { status, description, headers }
-}
-
 priv fn find_crlf_bytes(raw: [u8], from: u64) -> Option<u64> {
     let i = from
     while i + 1u64 < raw.len {
@@ -747,7 +679,8 @@ pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails
 
 test "decode headers with status and fields" {
     let raw = "NATS/1.0 404 No Messages\r\nNats-Stream: EVENTS\r\nNats-Sequence: 4711\r\n\r\n"
-    let parsed = decode_headers(std.bytes.of_str(raw).view_of())?
+    let parsed = decode_headers_lenient(std.bytes.of_str(raw).view_of())
+    assert parsed.header_error is .None
     assert parsed.status == .Some(404u64)
     assert parsed.description == .Some("No Messages")
     assert parsed.headers.len() == 2u64

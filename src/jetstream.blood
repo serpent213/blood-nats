@@ -436,7 +436,7 @@ pub fn Client.js_term_sync(mut c: Client, ack_subject: str) needs { std.sys.Net,
     }
 }
 
-priv fn parse_direct_get_reply(move reply: Message) -> StoredMessage fails { NatsError } {
+priv fn parse_direct_get_reply(stream: str, move reply: Message) -> StoredMessage fails { NatsError } {
     if reply.status is .Some(code) {
         if code == 404u64 {
             fail NatsError.NotFound
@@ -444,9 +444,8 @@ priv fn parse_direct_get_reply(move reply: Message) -> StoredMessage fails { Nat
         let desc = reply.status_desc ?? "direct get failed"
         fail NatsError.JetStream { code, err_code: 0u64, description: desc }
     }
-    let .Some(stream) = reply.last_header("Nats-Stream") else {
-        fail NatsError.Protocol { message: "Direct Get reply missing Nats-Stream header" }
-    }
+    // A missing CRLF can merge the first broker header into publisher text.
+    // The request already identifies the stream unambiguously.
     let .Some(seq_str) = reply.last_header("Nats-Sequence") else {
         fail NatsError.Protocol { message: "Direct Get reply missing Nats-Sequence header" }
     }
@@ -456,7 +455,7 @@ priv fn parse_direct_get_reply(move reply: Message) -> StoredMessage fails { Nat
     }
     let timestamp = reply.last_header("Nats-Time-Stamp") ?? ""
     StoredMessage {
-        stream,
+        stream: stream.clone(),
         seq,
         subject,
         timestamp,
@@ -478,7 +477,7 @@ pub fn Client.js_direct_get_seq(
     let body = w.finish_bytes()
     let subj = "$$JS.API.DIRECT.GET.${stream}"
     let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
-    parse_direct_get_reply(move reply)?
+    parse_direct_get_reply(stream, move reply)?
 }
 
 pub fn Client.js_direct_get_last(
@@ -493,7 +492,7 @@ pub fn Client.js_direct_get_last(
     let body = w.finish_bytes()
     let subj = "$$JS.API.DIRECT.GET.${stream}"
     let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
-    parse_direct_get_reply(move reply)?
+    parse_direct_get_reply(stream, move reply)?
 }
 
 pub fn Client.js_direct_get_next(
@@ -510,7 +509,7 @@ pub fn Client.js_direct_get_next(
     let body = w.finish_bytes()
     let subj = "$$JS.API.DIRECT.GET.${stream}"
     let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
-    parse_direct_get_reply(move reply)?
+    parse_direct_get_reply(stream, move reply)?
 }
 
 pub fn Client.js_delete_msg(
@@ -690,7 +689,7 @@ test "parse_direct_get_reply prefers final broker-appended metadata headers" {
         headers: hdrs,
         payload: std.bytes.of_str("{\"body\":\"hi\"}"),
     }
-    let stored = parse_direct_get_reply(move reply)?
+    let stored = parse_direct_get_reply("RS_1", move reply)?
     assert stored.stream == "RS_1"
     assert stored.seq == 42u64
     assert stored.subject == "rootshuffle.v0.mail.voice.eder"
@@ -705,9 +704,20 @@ test "parse_direct_get_reply preserves header_error while reading trailing broke
     let wire = "HMSG _INBOX.1 1 ${hlen} ${hlen}\r\n${raw_hdr}\r\n"
     d.push(std.bytes.of_str(wire).view_of())
     let .Some(.Msg(reply)) = d.next_frame()? else { assert false; return }
-    let stored = parse_direct_get_reply(move reply)?
+    let stored = parse_direct_get_reply("RS_1", move reply)?
     assert stored.stream == "RS_1"
     assert stored.seq == 7u64
     assert stored.subject == "a.b"
     assert stored.header_error is .Some(_)
+}
+
+test "Direct Get uses the requested stream when the first broker header is swallowed" {
+    let d = FrameDecoder.new()
+    let raw = "NATS/1.0\r\nNats-Stream: FORGED\r\nX: mergedNats-Stream: RS_1\r\nNats-Sequence: 14\r\nNats-Subject: a.b\r\n\r\n"
+    let n = raw.len()
+    d.push(std.bytes.of_str("HMSG _INBOX.1 1 ${n} ${n}\r\n${raw}\r\n").view_of())
+    let .Some(.Msg(reply)) = d.next_frame()? else { assert false; return }
+    let stored = parse_direct_get_reply("RS_1", move reply)?
+    assert stored.stream == "RS_1"
+    assert stored.seq == 14u64
 }

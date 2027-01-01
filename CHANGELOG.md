@@ -4,6 +4,12 @@ All notable changes to `blood-nats` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2027-01-02
+
+- Direct Get takes the stream name from the request, including when malformed headers absorb the first broker header.
+- Failed writes retire the transport. Subscription-specific waits keep asynchronous server errors separate from replies. Use `take_async_error()` to retrieve the first pending error.
+- Removed the strict `decode_headers` function. Use `decode_headers_lenient` and check `header_error`.
+
 ## [0.1.2] - 2027-01-01
 
 ### Fixed

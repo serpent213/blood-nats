@@ -40,7 +40,7 @@
           bloodLib = blood-nix.lib.${system};
           nats = bloodLib.buildBloodPackage {
             pname = "nats";
-            version = "0.1.2";
+            version = "0.1.3";
             src = bloodSrc;
             emit = "source";
             doCheck = true;

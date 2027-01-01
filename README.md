@@ -17,11 +17,13 @@ A lean, pure-[Blood](https://blood-lang.org) client for **NATS Core**, **JetStre
 - **Key-Value Store (ADR-8):** `kv_create_bucket`, `kv_delete_bucket`, `kv_bucket_state`, `kv_get`, `kv_get_entry`, `kv_get_revision`, `kv_put`, `kv_create`, `kv_update` (CAS), `kv_delete`, `kv_purge`, and `kv_keys` — interoperable with `nats kv`.
 - **Linear, capability-scoped design:** `nats.Client` is a `linear struct` (enforcing explicit `close()`), synchronous, and requires no hidden background threads or scheduler capabilities.
 
-## Scope & non-goals (v0.1.2)
+## Scope & non-goals (v0.1.3)
 
 `nats` intentionally stays small and explicit:
 
 - **Single-connection client:** No built-in background auto-reconnect or cluster failover. Dropped connections fail with `NatsError.Closed` / `NatsError.Io` so callers can apply their own reconnect and backoff strategy.
+- A write failure closes the transport because part of the frame may have reached the server. Close the client and reconnect. Read timeouts alone leave the connection usable.
+- NATS `-ERR` frames carry no request ID. When waiting for a particular subscription or request, the client retains the first pending error. Retrieve it with `take_async_error()` or the next connection-wide `ping()` or `next_msg()`. A denied request may time out. JetStream errors in replies are still request-specific.
 - **Not yet implemented:** NKey/JWT `.creds` authentication, push consumers, streaming KV watchers, and JetStream Object Store.
 
 ## Installation
@@ -36,8 +38,8 @@ Package {
         Dep {
             name: "nats"
             source: .Git {
-                url: "https://github.com/serpent213/blood-nats.git"
-                tag: "v0.1.2"
+                url: "https://git.teralink.net/self/blood-nats.git"
+                tag: "v0.1.3"
             }
             caps: [.Clock, .Fs, .Net, .Random]
         }
