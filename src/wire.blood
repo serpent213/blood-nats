@@ -212,11 +212,10 @@ priv fn find_crlf_bytes(raw: [u8], from: u64) -> Option<u64> {
     .None
 }
 
-// Lenient header decoder for framed HMSG traffic: always completes without
-// failing the stream decoder, records the first malformed header line in
-// `header_error`, and keeps parsing subsequent valid header lines (such as
-// server-appended Direct Get metadata headers).
-pub fn decode_headers_lenient(raw: [u8]) -> ParsedHeaders {
+// Decode framed HMSG headers without interrupting the stream. Check
+// `header_error` for the first malformed line. Later valid headers, including
+// broker-appended Direct Get metadata, are still available.
+pub fn decode_headers(raw: [u8]) -> ParsedHeaders {
     let status: Option<u64> = .None
     let description: Option<str> = .None
     let headers = Vec.new<Header>()
@@ -659,7 +658,7 @@ pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails
         if slice[body_start + total_len] != 13u8 || slice[body_start + total_len + 1u64] != 10u8 {
             fail NatsError.Protocol { message: "missing CRLF after HMSG payload" }
         }
-        let parsed = decode_headers_lenient(slice[body_start..(body_start + hdr_len)])
+        let parsed = decode_headers(slice[body_start..(body_start + hdr_len)])
         let payload = slice[(body_start + hdr_len)..(body_start + total_len)].to_vec()
         d.pos = frame_end
         d.compact()
@@ -679,7 +678,7 @@ pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails
 
 test "decode headers with status and fields" {
     let raw = "NATS/1.0 404 No Messages\r\nNats-Stream: EVENTS\r\nNats-Sequence: 4711\r\n\r\n"
-    let parsed = decode_headers_lenient(std.bytes.of_str(raw).view_of())
+    let parsed = decode_headers(std.bytes.of_str(raw).view_of())
     assert parsed.header_error is .None
     assert parsed.status == .Some(404u64)
     assert parsed.description == .Some("No Messages")

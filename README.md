@@ -17,7 +17,7 @@ A lean, pure-[Blood](https://blood-lang.org) client for **NATS Core**, **JetStre
 - **Key-Value Store (ADR-8):** `kv_create_bucket`, `kv_delete_bucket`, `kv_bucket_state`, `kv_get`, `kv_get_entry`, `kv_get_revision`, `kv_put`, `kv_create`, `kv_update` (CAS), `kv_delete`, `kv_purge`, and `kv_keys` — interoperable with `nats kv`.
 - **Linear, capability-scoped design:** `nats.Client` is a `linear struct` (enforcing explicit `close()`), synchronous, and requires no hidden background threads or scheduler capabilities.
 
-## Scope & non-goals (v0.1.4)
+## Scope & non-goals (v0.1.5)
 
 `nats` intentionally stays small and explicit:
 
@@ -39,7 +39,7 @@ Package {
             name: "nats"
             source: .Git {
                 url: "https://git.teralink.net/self/blood-nats.git"
-                tag: "v0.1.4"
+                tag: "v0.1.5"
             }
             caps: [.Clock, .Fs, .Net, .Random]
         }

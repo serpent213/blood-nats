@@ -1,6 +1,6 @@
 Package {
     name: "nats"
-    version: "0.1.4"
+    version: "0.1.5"
     toolchain: "0.0.28"
     caps: [.Clock, .Fs, .Net, .Random]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
