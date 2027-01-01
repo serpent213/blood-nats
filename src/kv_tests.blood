@@ -183,3 +183,28 @@ test "live timed-out request unsubscribes and does not misdeliver late reply" {
         assert got.payload_text()? == "fresh-other"
     }
 }
+
+test "live request ignores uncorrelated -ERR and failed write retires transport" {
+    provide { std.sys.Host, tls.Unaudited } {
+        if std.sys.Env.var("NATS_LIVE_TEST") != .Some("1") { return }
+        let url = std.sys.Env.var("NATS_URL") ?? "nats://127.0.0.1:4222"
+        let c = Client.connect(url)?
+        defer c.close()
+        c.decoder.push(std.bytes.of_str("-ERR 'earlier publish'\r\n").view_of())
+        let _ = c.request("$$JS.API.INFO", Vec.new<Header>(), Vec.new<u8>().view_of())?
+        assert c.take_async_error() == .Some("'earlier publish'")
+        assert c.take_async_error() is .None
+        c.set_timeout_ns(1u64)
+        let failed = try { c.publish("nats.test.deadline", std.bytes.of_str("deadline").view_of())?; false } catch {
+            NatsError.Timeout => true,
+            e => fail e,
+        }
+        assert failed
+        c.set_timeout_ns(2000000000u64)
+        let closed = try { c.ping()?; false } catch {
+            NatsError.Closed => true,
+            e => fail e,
+        }
+        assert closed
+    }
+}

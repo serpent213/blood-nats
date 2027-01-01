@@ -4,6 +4,11 @@ All notable changes to `blood-nats` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2027-01-02
+
+- Keep live test host capabilities in the test-only module so Blood accepts the library as a fetched dependency.
+- Recognize JetStream error 10043 (missing sequence during deletion) as `NotFound`.
+
 ## [0.1.3] - 2027-01-02
 
 - Direct Get takes the stream name from the request, including when malformed headers absorb the first broker header.

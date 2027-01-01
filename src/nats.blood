@@ -1,6 +1,6 @@
 namespace nats
 
-pub const VERSION: str = "0.1.3"
+pub const VERSION: str = "0.1.4"
 pub const U64_MAX: u64 = 18446744073709551615u64
 
 pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
@@ -91,7 +91,7 @@ pub fn version() -> str {
 }
 
 test "version returns semver" {
-    assert version() == "0.1.3"
+    assert version() == "0.1.4"
 }
 
 test "NatsError.message sanitizes server escape sequences" {

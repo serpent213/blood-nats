@@ -169,7 +169,7 @@ priv fn check_js_api_error(root: std.json.DocNode) fails { NatsError } {
         let code = js_opt_u64(err_node, "code") ?? 500u64
         let err_code = js_opt_u64(err_node, "err_code") ?? 0u64
         let description = js_opt_str(err_node, "description") ?? "unknown JetStream error"
-        if code == 404u64 || err_code == 10037u64 || err_code == 10057u64 {
+        if code == 404u64 || err_code == 10037u64 || err_code == 10043u64 || err_code == 10057u64 {
             fail NatsError.NotFound
         }
         fail NatsError.JetStream { code, err_code, description }
