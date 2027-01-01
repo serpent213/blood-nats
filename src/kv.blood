@@ -516,18 +516,13 @@ test "kv_entry_from_stored distinguishes put, delete, and purge" {
     assert e3.is_deleted()
 }
 
-priv fn kv_live_test_enabled() -> bool needs { std.sys.Env } {
-    if std.sys.Env.var("NATS_LIVE_TEST") is .Some(v) {
-        if v == "1" || v == "true" {
-            return true
-        }
-    }
-    false
-}
-
 test "live nats KV bucket CRUD, CAS, create-over-delete, purge, and keys" {
     provide { std.sys.Host, tls.Unaudited } {
-        if !kv_live_test_enabled() {
+        let enabled = match std.sys.Env.var("NATS_LIVE_TEST") {
+            .Some(v) => v == "1" || v == "true",
+            .None => false,
+        }
+        if !enabled {
             return
         }
         let url = std.sys.Env.var("NATS_URL") ?? "nats://127.0.0.1:4222"
