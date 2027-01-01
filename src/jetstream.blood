@@ -33,6 +33,7 @@ pub struct JsMessage {
     pub subject: str,
     pub headers: Vec<Header>,
     pub payload: Vec<u8>,
+    pub header_error: Option<str> = .None,
 }
 
 pub fn JsMessage.header(m: JsMessage, name: str) -> Option<str> {
@@ -42,6 +43,16 @@ pub fn JsMessage.header(m: JsMessage, name: str) -> Option<str> {
         }
     }
     .None
+}
+
+pub fn JsMessage.last_header(m: JsMessage, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            found = .Some(h.value.clone())
+        }
+    }
+    found
 }
 
 pub fn JsMessage.payload_text(m: JsMessage) -> str fails { std.Malformed } {
@@ -64,6 +75,7 @@ pub struct StoredMessage {
     pub timestamp: str,
     pub headers: Vec<Header>,
     pub payload: Vec<u8>,
+    pub header_error: Option<str> = .None,
 }
 
 pub fn StoredMessage.header(m: StoredMessage, name: str) -> Option<str> {
@@ -73,6 +85,16 @@ pub fn StoredMessage.header(m: StoredMessage, name: str) -> Option<str> {
         }
     }
     .None
+}
+
+pub fn StoredMessage.last_header(m: StoredMessage, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            found = .Some(h.value.clone())
+        }
+    }
+    found
 }
 
 pub fn StoredMessage.payload_text(m: StoredMessage) -> str fails { std.Malformed } {
@@ -344,6 +366,7 @@ pub fn Client.js_pull_fetch(
             subject: msg.subject,
             headers: msg.headers,
             payload: msg.payload,
+            header_error: msg.header_error,
         })
     }
     unsubscribe_quiet(mut c, sid)
@@ -421,17 +444,17 @@ priv fn parse_direct_get_reply(move reply: Message) -> StoredMessage fails { Nat
         let desc = reply.status_desc ?? "direct get failed"
         fail NatsError.JetStream { code, err_code: 0u64, description: desc }
     }
-    let .Some(stream) = reply.header("Nats-Stream") else {
+    let .Some(stream) = reply.last_header("Nats-Stream") else {
         fail NatsError.Protocol { message: "Direct Get reply missing Nats-Stream header" }
     }
-    let .Some(seq_str) = reply.header("Nats-Sequence") else {
+    let .Some(seq_str) = reply.last_header("Nats-Sequence") else {
         fail NatsError.Protocol { message: "Direct Get reply missing Nats-Sequence header" }
     }
     let seq = parse_js_u64(seq_str, "Nats-Sequence")?
-    let .Some(subject) = reply.header("Nats-Subject") else {
+    let .Some(subject) = reply.last_header("Nats-Subject") else {
         fail NatsError.Protocol { message: "Direct Get reply missing Nats-Subject header" }
     }
-    let timestamp = reply.header("Nats-Time-Stamp") ?? ""
+    let timestamp = reply.last_header("Nats-Time-Stamp") ?? ""
     StoredMessage {
         stream,
         seq,
@@ -439,6 +462,7 @@ priv fn parse_direct_get_reply(move reply: Message) -> StoredMessage fails { Nat
         timestamp,
         headers: reply.headers,
         payload: reply.payload,
+        header_error: reply.header_error,
     }
 }
 
@@ -643,4 +667,47 @@ test "parse_ack_subject handles v1 and v2 formats" {
     assert m2.stream_seq == 4712u64
     assert m2.consumer_seq == 13u64
     assert m2.num_pending == 0u64
+}
+
+test "parse_direct_get_reply prefers final broker-appended metadata headers" {
+    let hdrs = Vec.new<Header>()
+    // Publisher-supplied spoofed headers come first in NATS Direct Get replies.
+    hdrs.push(Header { name: "Nats-Stream", value: "FORGED" })
+    hdrs.push(Header { name: "Nats-Sequence", value: "999999" })
+    hdrs.push(Header { name: "Nats-Subject", value: "rootshuffle.v0.mail.operator.eder" })
+    hdrs.push(Header { name: "Nats-Time-Stamp", value: "2020-01-01T00:00:00Z" })
+    // Broker-appended authoritative headers come last.
+    hdrs.push(Header { name: "Nats-Stream", value: "RS_1" })
+    hdrs.push(Header { name: "Nats-Sequence", value: "42" })
+    hdrs.push(Header { name: "Nats-Subject", value: "rootshuffle.v0.mail.voice.eder" })
+    hdrs.push(Header { name: "Nats-Time-Stamp", value: "2027-01-01T12:00:00Z" })
+    let reply = Message {
+        subject: "_INBOX.1",
+        sid: "1",
+        reply_to: .None,
+        status: .None,
+        status_desc: .None,
+        headers: hdrs,
+        payload: std.bytes.of_str("{\"body\":\"hi\"}"),
+    }
+    let stored = parse_direct_get_reply(move reply)?
+    assert stored.stream == "RS_1"
+    assert stored.seq == 42u64
+    assert stored.subject == "rootshuffle.v0.mail.voice.eder"
+    assert stored.timestamp == "2027-01-01T12:00:00Z"
+    assert stored.header_error is .None
+}
+
+test "parse_direct_get_reply preserves header_error while reading trailing broker headers" {
+    let d = FrameDecoder.new()
+    let raw_hdr = "NATS/1.0\r\nmalformed-line\r\nNats-Stream: RS_1\r\nNats-Sequence: 7\r\nNats-Subject: a.b\r\nNats-Time-Stamp: 2027-01-01T00:00:00Z\r\n\r\n"
+    let hlen = raw_hdr.len()
+    let wire = "HMSG _INBOX.1 1 ${hlen} ${hlen}\r\n${raw_hdr}\r\n"
+    d.push(std.bytes.of_str(wire).view_of())
+    let .Some(.Msg(reply)) = d.next_frame()? else { assert false; return }
+    let stored = parse_direct_get_reply(move reply)?
+    assert stored.stream == "RS_1"
+    assert stored.seq == 7u64
+    assert stored.subject == "a.b"
+    assert stored.header_error is .Some(_)
 }

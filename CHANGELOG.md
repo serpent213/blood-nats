@@ -4,6 +4,15 @@ All notable changes to `blood-nats` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2027-01-01
+
+### Fixed
+- **Direct Get header spoofing protection:** Added `last_header()` to `Message`, `JsMessage`, and `StoredMessage`, and updated `parse_direct_get_reply` to read the final (broker-appended) `Nats-Stream`, `Nats-Sequence`, `Nats-Subject`, and `Nats-Time-Stamp` headers instead of publisher-supplied earlier values.
+- **Resilient `HMSG` header decoding:** Switched `FrameDecoder`'s `HMSG` path to a byte-level lenient header decoder (`decode_headers_lenient`) that always consumes the full wire frame, preserves subsequent valid headers (including broker-appended Direct Get metadata), and surfaces malformed header lines via `header_error: Option<str>` on `Message`, `JsMessage`, and `StoredMessage` instead of wedging the connection.
+
+### Added
+- Unit tests covering `Message.last_header`, adversarial duplicate Direct Get metadata headers, and malformed `HMSG` header lines without wedging subsequent frames.
+
 ## [0.1.1] - 2027-01-01
 
 ### Fixed

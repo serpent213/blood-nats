@@ -15,6 +15,7 @@ pub struct Message {
     pub status_desc: Option<str>,
     pub headers: Vec<Header>,
     pub payload: Vec<u8>,
+    pub header_error: Option<str> = .None,
 }
 
 pub fn Message.header(m: Message, name: str) -> Option<str> {
@@ -24,6 +25,16 @@ pub fn Message.header(m: Message, name: str) -> Option<str> {
         }
     }
     .None
+}
+
+pub fn Message.last_header(m: Message, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            found = .Some(h.value.clone())
+        }
+    }
+    found
 }
 
 pub fn Message.headers_for(m: Message, name: str) -> Vec<str> {
@@ -70,6 +81,7 @@ pub struct ParsedHeaders {
     pub status: Option<u64>,
     pub description: Option<str>,
     pub headers: Vec<Header>,
+    pub header_error: Option<str> = .None,
 }
 
 pub enum ServerFrame {
@@ -255,6 +267,134 @@ pub fn decode_headers(raw: [u8]) -> ParsedHeaders fails { NatsError } {
         i = i + 1u64
     }
     ParsedHeaders { status, description, headers }
+}
+
+priv fn find_crlf_bytes(raw: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 1u64 < raw.len {
+        if raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+// Lenient header decoder for framed HMSG traffic: always completes without
+// failing the stream decoder, records the first malformed header line in
+// `header_error`, and keeps parsing subsequent valid header lines (such as
+// server-appended Direct Get metadata headers).
+pub fn decode_headers_lenient(raw: [u8]) -> ParsedHeaders {
+    let status: Option<u64> = .None
+    let description: Option<str> = .None
+    let headers = Vec.new<Header>()
+    let header_error: Option<str> = .None
+
+    if raw.len == 0u64 {
+        return ParsedHeaders {
+            status,
+            description,
+            headers,
+            header_error: .Some("empty NATS header block"),
+        }
+    }
+
+    let first_end = find_crlf_bytes(raw, 0u64) ?? raw.len
+    let first_res: Result<str, str> = try {
+        .Ok(std.text.from_utf8_slice(raw[0u64..first_end])?)
+    } catch {
+        std.Malformed { .. } => .Err("non-UTF8 NATS header preamble"),
+    }
+    match first_res {
+        .Err(err) => {
+            header_error = .Some(err)
+        },
+        .Ok(first_raw) => {
+            let first = first_raw.trim()
+            if !first.starts_with("NATS/1.0") {
+                header_error = .Some("unexpected NATS header preamble: ${first}")
+            } else if first.len() > 8u64 {
+                let rest_view: view str = first[8u64..first.len()]
+                let rest = rest_view.to_owned().trim()
+                if !rest.is_empty() {
+                    let code_str = ""
+                    let desc_str: Option<str> = .None
+                    let found_sp: Option<u64> = try { .Some(rest.find(" ")?) } catch { NotFound => .None }
+                    match found_sp {
+                        .Some(idx) => {
+                            let c_view: view str = rest[0u64..idx]
+                            code_str = c_view.to_owned()
+                            let d_view: view str = rest[(idx + 1u64)..rest.len()]
+                            let d = d_view.to_owned().trim()
+                            if !d.is_empty() {
+                                desc_str = .Some(d)
+                            }
+                        },
+                        .None => {
+                            code_str = rest
+                        },
+                    }
+                    let code_res: Result<u64, str> = try {
+                        .Ok(std.num.parse_u64(code_str)?)
+                    } catch {
+                        std.Malformed { .. } => .Err("invalid NATS status code: ${code_str}"),
+                        std.Overflow { .. } => .Err("overflow NATS status code: ${code_str}"),
+                    }
+                    match code_res {
+                        .Ok(code) => {
+                            status = .Some(code)
+                            description = desc_str
+                        },
+                        .Err(err) => {
+                            header_error = .Some(err)
+                        },
+                    }
+                }
+            }
+        },
+    }
+
+    let pos = if first_end + 2u64 <= raw.len { first_end + 2u64 } else { raw.len }
+    while pos < raw.len {
+        let next_end = find_crlf_bytes(raw, pos) ?? raw.len
+        let line_slice = raw[pos..next_end]
+        pos = if next_end + 2u64 <= raw.len { next_end + 2u64 } else { raw.len }
+        if line_slice.len == 0u64 {
+            continue
+        }
+        let line_res: Result<str, str> = try {
+            .Ok(std.text.from_utf8_slice(line_slice)?)
+        } catch {
+            std.Malformed { .. } => .Err("non-UTF8 NATS header line"),
+        }
+        match line_res {
+            .Err(err) => {
+                if header_error is .None {
+                    header_error = .Some(err)
+                }
+            },
+            .Ok(line) => {
+                let colon: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound => .None }
+                match colon {
+                    .Some(idx) => {
+                        let k_view: view str = line[0u64..idx]
+                        let v_view: view str = line[(idx + 1u64)..line.len()]
+                        headers.push(Header {
+                            name: k_view.to_owned().trim(),
+                            value: v_view.to_owned().trim(),
+                        })
+                    },
+                    .None => {
+                        if header_error is .None {
+                            header_error = .Some("malformed NATS header line: ${line}")
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    ParsedHeaders { status, description, headers, header_error }
 }
 
 pub fn encode_connect(opts: ConnectOptions) -> std.bytes.Bytes {
@@ -587,7 +727,7 @@ pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails
         if slice[body_start + total_len] != 13u8 || slice[body_start + total_len + 1u64] != 10u8 {
             fail NatsError.Protocol { message: "missing CRLF after HMSG payload" }
         }
-        let parsed = decode_headers(slice[body_start..(body_start + hdr_len)])?
+        let parsed = decode_headers_lenient(slice[body_start..(body_start + hdr_len)])
         let payload = slice[(body_start + hdr_len)..(body_start + total_len)].to_vec()
         d.pos = frame_end
         d.compact()
@@ -599,6 +739,7 @@ pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails
             status_desc: parsed.description,
             headers: parsed.headers,
             payload,
+            header_error: parsed.header_error,
         }))
     }
     fail NatsError.Protocol { message: "unexpected NATS frame: ${line}" }
@@ -748,4 +889,42 @@ test "frame decoder rejects u64::MAX lengths and oversized control lines" {
         _ => ?,
     }
     assert !ok4
+}
+
+test "frame decoder consumes HMSG with malformed headers without wedging stream" {
+    let d = FrameDecoder.new()
+    let bad_hdr = "NATS/1.0\r\nthis-line-has-no-colon\r\nNats-Stream: RS_1\r\nNats-Sequence: 42\r\n\r\n"
+    let payload = "ok"
+    let hlen = bad_hdr.len()
+    let tlen = hlen + payload.len()
+    let wire = "HMSG _INBOX.1 1 ${hlen} ${tlen}\r\n${bad_hdr}${payload}\r\nPING\r\n"
+    d.push(std.bytes.of_str(wire).view_of())
+
+    let f1 = d.next_frame()?
+    let .Some(.Msg(m)) = f1 else { assert false; return }
+    assert m.header_error is .Some(_)
+    assert m.header("Nats-Stream") == .Some("RS_1")
+    assert m.last_header("Nats-Sequence") == .Some("42")
+    assert m.payload_text()? == "ok"
+
+    // The following frame must still decode cleanly (no wedged buffer).
+    let f2 = d.next_frame()?
+    assert f2 is .Some(.Ping)
+}
+
+test "Message.last_header returns final duplicate header value" {
+    let hdrs = Vec.new<Header>()
+    hdrs.push(Header { name: "Nats-Subject", value: "forged.subject" })
+    hdrs.push(Header { name: "nats-subject", value: "real.subject" })
+    let m = Message {
+        subject: "_INBOX.1",
+        sid: "1",
+        reply_to: .None,
+        status: .None,
+        status_desc: .None,
+        headers: hdrs,
+        payload: Vec.new<u8>(),
+    }
+    assert m.header("Nats-Subject") == .Some("forged.subject")
+    assert m.last_header("Nats-Subject") == .Some("real.subject")
 }
