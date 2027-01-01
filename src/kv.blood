@@ -118,15 +118,19 @@ priv fn kv_opt_u64(node: std.json.DocNode, key: str) -> Option<u64> {
 
 priv fn kv_check_js_error(root: std.json.DocNode) fails { NatsError } {
     if root.get("error") is .Some(err_node) {
-        if err_node.is_object() {
-            let code = kv_opt_u64(err_node, "code") ?? 500u64
-            let err_code = kv_opt_u64(err_node, "err_code") ?? 0u64
-            let description = kv_opt_str(err_node, "description") ?? "unknown JetStream error"
-            if code == 404u64 || err_code == 10037u64 || err_code == 10057u64 || err_code == 10059u64 {
-                fail NatsError.NotFound
-            }
-            fail NatsError.JetStream { code, err_code, description }
+        if err_node.is_null() {
+            return
         }
+        if !err_node.is_object() {
+            fail NatsError.Json { message: "malformed JetStream error field" }
+        }
+        let code = kv_opt_u64(err_node, "code") ?? 500u64
+        let err_code = kv_opt_u64(err_node, "err_code") ?? 0u64
+        let description = kv_opt_str(err_node, "description") ?? "unknown JetStream error"
+        if code == 404u64 || err_code == 10037u64 || err_code == 10057u64 || err_code == 10059u64 {
+            fail NatsError.NotFound
+        }
+        fail NatsError.JetStream { code, err_code, description }
     }
 }
 
@@ -235,7 +239,15 @@ pub fn Client.kv_delete_bucket(
     let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
         std.json.Bad { .. } => fail NatsError.Json { message: "invalid KV bucket delete response JSON" },
     }
-    kv_check_js_error(doc.root())?
+    let root = doc.root()
+    kv_check_js_error(root)?
+    if root.get("success") is .Some(s) {
+        if s.as_bool() != .Some(true) {
+            fail NatsError.Json { message: "KV bucket delete response missing success=true" }
+        }
+    } else {
+        fail NatsError.Json { message: "KV bucket delete response missing success=true" }
+    }
 }
 
 pub fn Client.kv_bucket_state(

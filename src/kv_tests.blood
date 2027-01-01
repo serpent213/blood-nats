@@ -129,3 +129,57 @@ test "live nats KV bucket CRUD, CAS, create-over-delete, purge, and keys" {
         }
     }
 }
+
+test "live timed-out request unsubscribes and does not misdeliver late reply" {
+    provide { std.sys.Host, tls.Unaudited } {
+        let enabled = match std.sys.Env.var("NATS_LIVE_TEST") {
+            .Some(v) => v == "1" || v == "true",
+            .None => false,
+        }
+        if !enabled {
+            return
+        }
+        let url = std.sys.Env.var("NATS_URL") ?? "nats://127.0.0.1:4222"
+        let responder = Client.connect(url, .Some("nats-timeout-responder"))?
+        defer responder.close()
+        let requester = Client.connect(url, .Some("nats-timeout-requester"))?
+        defer requester.close()
+
+        let rnd = std.sys.Random.bytes(4u64)?
+        let tag = std.enc.hex_str(rnd.view_of())
+        let req_subj = "nats.test.late.${tag}"
+        let other_subj = "nats.test.other.${tag}"
+
+        let _ = responder.subscribe(req_subj, .None)?
+        let other_sid = requester.subscribe(other_subj, .None)?
+        responder.ping()?
+        requester.ping()?
+
+        // Short timeout so requester times out before responder replies.
+        requester.set_timeout_ns(80000000u64)
+        let timed_out = try {
+            let _ = requester.request(req_subj, Vec.new<Header>(), std.bytes.of_str("hi").view_of())?
+            false
+        } catch {
+            NatsError.Timeout => true,
+            e => fail e,
+        }
+        assert timed_out
+
+        // Responder now sends the late reply, plus an unrelated message on other_subj.
+        let req_msg = responder.next_msg()?
+        let .Some(reply_to) = req_msg.reply_to else {
+            assert false
+            return
+        }
+        responder.publish(reply_to, std.bytes.of_str("stale-reply").view_of())?
+        responder.publish(other_subj, std.bytes.of_str("fresh-other").view_of())?
+        responder.ping()?
+
+        requester.set_timeout_ns(2000000000u64)
+        let got = requester.next_msg()?
+        assert got.sid == other_sid
+        assert got.subject == other_subj
+        assert got.payload_text()? == "fresh-other"
+    }
+}

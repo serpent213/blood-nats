@@ -260,10 +260,55 @@ priv fn run_mock_nats_server(
     tls.Tls.close_server(move srv)
 }
 
+priv fn run_mock_trailing_plain_server(
+    port_ch: std.sync.Channel<u16>,
+) needs { std.sys.Net } {
+    let bind_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(bind_addr) = bind_opt else {
+        let _ = port_ch.try_send(0u16)
+        return
+    }
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listener) = move listener_opt else {
+        let _ = port_ch.try_send(0u16)
+        return
+    }
+    let port: u16 = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => 0u16,
+    }
+    let _ = port_ch.try_send(port)
+    if port == 0u16 {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let accepted_opt: Option<std.os.Fd> = try {
+        let conn_fd = std.sys.Net.accept(listener)?
+        .Some(move conn_fd)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Net.close_quiet(move listener)
+    let .Some(fd) = move accepted_opt else { return }
+    let banner = "INFO {\"server_id\":\"MOCK\",\"server_name\":\"mock-trailing\",\"version\":\"2.15.3\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"jetstream\":true,\"client_id\":1,\"tls_required\":true,\"tls_available\":true}\r\nTRAILING-PLAINTEXT\r\n"
+    let _ = try { std.sys.Net.send(fd, std.bytes.of_str(banner).view_of())?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
 test "nats STARTTLS succeeds with trusted system roots and rejects untrusted or plaintext servers" {
     provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let now = std.sys.Clock.wall()
         let pki = make_test_pki("127.0.0.1", now)?
+        let pki_wrong_host = make_test_pki("wrong.example.test", now)?
 
         // 1. tls:// with trusted CA via std.sys.TlsRoots.Test succeeds and exchanges encrypted frames.
         provide { std.sys.TlsRoots.Test } {
@@ -416,6 +461,61 @@ test "nats STARTTLS succeeds with trusted system roots and rejects untrusted or 
                     _ => ?,
                 }
                 assert err_msg.contains("does not advertise TLS")
+            }
+        }
+
+        // 7. tls:// rejects plaintext bytes coalesced after the initial INFO banner.
+        provide { std.sys.TlsRoots.Empty } {
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_trailing_plain_server(port_ch)
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let err_msg = try {
+                    let c = Client.connect("tls://127.0.0.1:${port}", .Some("trailing-test"))?
+                    c.close()
+                    ""
+                } catch {
+                    NatsError.Protocol { message } => message,
+                    _ => ?,
+                }
+                assert err_msg.contains("trailing plaintext")
+            }
+        }
+
+        // 8. tls:// rejects a certificate whose SAN does not match the URL host.
+        provide { std.sys.TlsRoots.Test } {
+            std.sys.TlsRoots.Test.set_pem(pki_wrong_host.ca_pem.view_of())
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_nats_server(
+                        port_ch,
+                        true,
+                        pki_wrong_host.leaf_der,
+                        pki_wrong_host.ca_der,
+                        pki_wrong_host.leaf_key,
+                    )
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let err_msg = try {
+                    let c = Client.connect("tls://127.0.0.1:${port}", .Some("url-host-mismatch"))?
+                    c.close()
+                    ""
+                } catch {
+                    NatsError.Tls { message } => message,
+                    _ => ?,
+                }
+                assert err_msg.contains("NameMismatch")
             }
         }
     }

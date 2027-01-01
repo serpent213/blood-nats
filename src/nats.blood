@@ -1,6 +1,59 @@
 namespace nats
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
+pub const U64_MAX: u64 = 18446744073709551615u64
+
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > U64_MAX - b {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+// Strips ASCII C0/DEL, UTF-8 C1 controls (U+0080..U+009F), BiDi overrides,
+// and Unicode line/paragraph separators so broker-controlled error strings
+// cannot inject terminal escape sequences or spoof log lines.
+pub fn sanitize_diagnostic(raw: str) -> str {
+    let out = Vec.with_capacity<u8>(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            out.push(32u8)
+            i = i + 1u64
+            continue
+        }
+        // UTF-8 C1 controls: U+0080..U+009F -> 0xC2 0x80..0x9F
+        if b == 0xC2u8 && i + 1u64 < n {
+            let b1 = raw.byte(i + 1u64)
+            if b1 >= 0x80u8 && b1 <= 0x9Fu8 {
+                out.push(32u8)
+                i = i + 2u64
+                continue
+            }
+        }
+        // U+2028/U+2029 (line/para sep) and U+202A..U+202E (BiDi) -> 0xE2 0x80 0xA8..0xAE
+        // U+2066..U+2069 (BiDi isolates) -> 0xE2 0x81 0xA6..0xA9
+        if b == 0xE2u8 && i + 2u64 < n {
+            let b1 = raw.byte(i + 1u64)
+            let b2 = raw.byte(i + 2u64)
+            if (b1 == 0x80u8 && b2 >= 0xA8u8 && b2 <= 0xAEu8)
+                || (b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8)
+            {
+                out.push(32u8)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push(b)
+        i = i + 1u64
+    }
+    try { std.text.from_utf8_slice(out.view_of())? } catch {
+        std.Malformed { .. } => "<non-utf8>",
+    }
+}
 
 pub enum NatsError {
     Io { message: str },
@@ -18,18 +71,18 @@ pub enum NatsError {
 
 pub fn NatsError.message(e: NatsError) -> str {
     match e {
-        .Io { message } => "io error: ${message}",
-        .Tls { message } => "tls error: ${message}",
-        .Protocol { message } => "protocol error: ${message}",
-        .Server { message } => "server error: ${message}",
+        .Io { message } => "io error: ${sanitize_diagnostic(message)}",
+        .Tls { message } => "tls error: ${sanitize_diagnostic(message)}",
+        .Protocol { message } => "protocol error: ${sanitize_diagnostic(message)}",
+        .Server { message } => "server error: ${sanitize_diagnostic(message)}",
         .Closed => "connection closed",
         .Timeout => "timeout",
         .NoResponders => "no responders",
-        .Json { message } => "json error: ${message}",
+        .Json { message } => "json error: ${sanitize_diagnostic(message)}",
         .JetStream { code, err_code, description } =>
-            "jetstream error ${code} (${err_code}): ${description}",
+            "jetstream error ${code} (${err_code}): ${sanitize_diagnostic(description)}",
         .NotFound => "not found",
-        .InvalidUrl { message } => "invalid url: ${message}",
+        .InvalidUrl { message } => "invalid url: ${sanitize_diagnostic(message)}",
     }
 }
 
@@ -38,5 +91,14 @@ pub fn version() -> str {
 }
 
 test "version returns semver" {
-    assert version() == "0.1.0"
+    assert version() == "0.1.1"
+}
+
+test "NatsError.message sanitizes server escape sequences" {
+    let err = NatsError.Server { message: "\u{001b}[31mboom\r\nfake" }
+    let msg = err.message()
+    assert !msg.contains("\u{001b}")
+    assert !msg.contains("\r")
+    assert !msg.contains("\n")
+    assert msg.contains("boom")
 }

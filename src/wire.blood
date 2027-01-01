@@ -380,15 +380,29 @@ pub fn encode_pong() -> std.bytes.Bytes {
     out
 }
 
+pub const MAX_CONTROL_LINE_BYTES: u64 = 65536u64
+pub const MAX_HEADER_BYTES: u64 = 65536u64
+pub const HARD_MAX_PAYLOAD_BYTES: u64 = 67108864u64
+
 pub struct FrameDecoder {
     buf: std.bytes.Bytes,
     pos: u64,
+    max_payload: u64,
 }
 
 pub fn FrameDecoder.new() -> FrameDecoder {
     FrameDecoder {
         buf: std.bytes.Bytes.with_capacity(4096u64),
         pos: 0u64,
+        max_payload: HARD_MAX_PAYLOAD_BYTES,
+    }
+}
+
+pub fn FrameDecoder.set_max_payload(mut d: FrameDecoder, max_payload: u64) {
+    if max_payload == 0u64 || max_payload > HARD_MAX_PAYLOAD_BYTES {
+        d.max_payload = HARD_MAX_PAYLOAD_BYTES
+    } else {
+        d.max_payload = max_payload
     }
 }
 
@@ -460,7 +474,15 @@ priv fn split_ws(s: str) -> Vec<str> {
 pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails { NatsError } {
     let slice = d.buf.view_of()
     let crlf_opt = find_crlf(slice, d.pos)
-    let .Some(crlf) = crlf_opt else { return .None }
+    let .Some(crlf) = crlf_opt else {
+        if d.remaining_len() > MAX_CONTROL_LINE_BYTES {
+            fail NatsError.Protocol { message: "NATS control line exceeds maximum length" }
+        }
+        return .None
+    }
+    if crlf - d.pos > MAX_CONTROL_LINE_BYTES {
+        fail NatsError.Protocol { message: "NATS control line exceeds maximum length" }
+    }
 
     let line = try { std.text.from_utf8_slice(slice[d.pos..crlf])? } catch {
         std.Malformed { .. } => fail NatsError.Protocol { message: "non-UTF8 NATS control line" },
@@ -510,10 +532,14 @@ pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails
         let reply_to: Option<str> = if parts.len() == 5u64 { .Some(parts[3u64].clone()) } else { .None }
         let len_tok = if parts.len() == 5u64 { parts[4u64].clone() } else { parts[3u64].clone() }
         let payload_len = parse_u64_strict(len_tok, "MSG byte count")?
-        let frame_end = body_start + payload_len + 2u64
-        if slice.len < frame_end {
+        if payload_len > d.max_payload {
+            fail NatsError.Protocol { message: "MSG payload length ${payload_len} exceeds limit ${d.max_payload}" }
+        }
+        let avail = slice.len - body_start
+        if avail < 2u64 || avail - 2u64 < payload_len {
             return .None
         }
+        let frame_end = body_start + payload_len + 2u64
         if slice[body_start + payload_len] != 13u8 || slice[body_start + payload_len + 1u64] != 10u8 {
             fail NatsError.Protocol { message: "missing CRLF after MSG payload" }
         }
@@ -546,10 +572,18 @@ pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails
         if hdr_len > total_len {
             fail NatsError.Protocol { message: "HMSG header length exceeds total length" }
         }
-        let frame_end = body_start + total_len + 2u64
-        if slice.len < frame_end {
+        if hdr_len > MAX_HEADER_BYTES {
+            fail NatsError.Protocol { message: "HMSG header length ${hdr_len} exceeds limit ${MAX_HEADER_BYTES}" }
+        }
+        let max_total = d.max_payload + MAX_HEADER_BYTES
+        if total_len > max_total {
+            fail NatsError.Protocol { message: "HMSG total length ${total_len} exceeds limit ${max_total}" }
+        }
+        let avail = slice.len - body_start
+        if avail < 2u64 || avail - 2u64 < total_len {
             return .None
         }
+        let frame_end = body_start + total_len + 2u64
         if slice[body_start + total_len] != 13u8 || slice[body_start + total_len + 1u64] != 10u8 {
             fail NatsError.Protocol { message: "missing CRLF after HMSG payload" }
         }
@@ -673,4 +707,45 @@ test "encode_headers rejects CRLF injection and invalid names" {
         _ => ?,
     }
     assert !bad_subj
+}
+
+test "frame decoder rejects u64::MAX lengths and oversized control lines" {
+    let d1 = FrameDecoder.new()
+    d1.push(std.bytes.of_str("MSG a.b 1 18446744073709551615\r\n").view_of())
+    let ok1 = try { let _ = d1.next_frame()?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !ok1
+
+    let d2 = FrameDecoder.new()
+    d2.push(std.bytes.of_str("HMSG a.b 1 0 18446744073709551615\r\n").view_of())
+    let ok2 = try { let _ = d2.next_frame()?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !ok2
+
+    let d3 = FrameDecoder.new()
+    d3.set_max_payload(16u64)
+    d3.push(std.bytes.of_str("MSG a.b 1 32\r\n").view_of())
+    let ok3 = try { let _ = d3.next_frame()?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !ok3
+
+    let d4 = FrameDecoder.new()
+    let big = Vec.with_capacity<u8>(MAX_CONTROL_LINE_BYTES + 16u64)
+    let i: u64 = 0u64
+    while i < MAX_CONTROL_LINE_BYTES + 16u64 {
+        big.push(65u8)
+        i = i + 1u64
+    }
+    d4.push(big.view_of())
+    let ok4 = try { let _ = d4.next_frame()?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !ok4
 }

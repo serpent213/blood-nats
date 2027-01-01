@@ -138,15 +138,19 @@ priv fn parse_js_u64(s: str, label: str) -> u64 fails { NatsError } {
 
 priv fn check_js_api_error(root: std.json.DocNode) fails { NatsError } {
     if root.get("error") is .Some(err_node) {
-        if err_node.is_object() {
-            let code = js_opt_u64(err_node, "code") ?? 500u64
-            let err_code = js_opt_u64(err_node, "err_code") ?? 0u64
-            let description = js_opt_str(err_node, "description") ?? "unknown JetStream error"
-            if code == 404u64 || err_code == 10037u64 || err_code == 10057u64 {
-                fail NatsError.NotFound
-            }
-            fail NatsError.JetStream { code, err_code, description }
+        if err_node.is_null() {
+            return
         }
+        if !err_node.is_object() {
+            fail NatsError.Json { message: "malformed JetStream error field" }
+        }
+        let code = js_opt_u64(err_node, "code") ?? 500u64
+        let err_code = js_opt_u64(err_node, "err_code") ?? 0u64
+        let description = js_opt_str(err_node, "description") ?? "unknown JetStream error"
+        if code == 404u64 || err_code == 10037u64 || err_code == 10057u64 {
+            fail NatsError.NotFound
+        }
+        fail NatsError.JetStream { code, err_code, description }
     }
 }
 
@@ -271,8 +275,8 @@ pub fn Client.js_pull_fetch(
     }
 
     // Bound the entire pull operation by a single overall deadline (not per-message).
-    let overall_budget_ns = eff_expires_ns + 2000000000u64
-    let overall_deadline_ns = std.sys.Clock.now() + overall_budget_ns
+    let overall_budget_ns = saturating_add_u64(eff_expires_ns, 2000000000u64)
+    let overall_deadline_ns = saturating_add_u64(std.sys.Clock.now(), overall_budget_ns)
 
     let out = Vec.new<JsMessage>()
     while out.len() < batch {
@@ -500,7 +504,11 @@ pub fn Client.js_delete_msg(
     let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
         std.json.Bad { .. } => fail NatsError.Json { message: "invalid delete response JSON" },
     }
-    check_js_api_error(doc.root())?
+    let root = doc.root()
+    check_js_api_error(root)?
+    if js_opt_bool(root, "success") != .Some(true) {
+        fail NatsError.Json { message: "delete response missing success=true" }
+    }
 }
 
 pub fn Client.js_stream_state(
@@ -594,7 +602,11 @@ pub fn Client.js_create_pull_consumer(
     let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
         std.json.Bad { .. } => fail NatsError.Json { message: "invalid consumer create response JSON" },
     }
-    check_js_api_error(doc.root())?
+    let root = doc.root()
+    check_js_api_error(root)?
+    if js_opt_str(root, "name") is .None {
+        fail NatsError.Json { message: "consumer create response missing name" }
+    }
 }
 
 pub fn Client.js_delete_consumer(
@@ -607,7 +619,11 @@ pub fn Client.js_delete_consumer(
     let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
         std.json.Bad { .. } => fail NatsError.Json { message: "invalid consumer delete response JSON" },
     }
-    check_js_api_error(doc.root())?
+    let root = doc.root()
+    check_js_api_error(root)?
+    if js_opt_bool(root, "success") != .Some(true) {
+        fail NatsError.Json { message: "consumer delete response missing success=true" }
+    }
 }
 
 test "parse_ack_subject handles v1 and v2 formats" {
