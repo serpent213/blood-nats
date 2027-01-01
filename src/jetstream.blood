@@ -1,0 +1,630 @@
+namespace nats
+
+@derive(Eq, Show)
+pub struct PubAck {
+    pub stream: str,
+    pub seq: u64,
+    pub duplicate: bool,
+}
+
+pub struct JsPublishOptions {
+    pub msg_id: Option<str> = .None,
+    pub expected_stream: Option<str> = .None,
+    pub expected_last_subject_seq: Option<u64> = .None,
+    pub expected_last_seq: Option<u64> = .None,
+    pub headers: Vec<Header> = Vec.new<Header>(),
+}
+
+@derive(Eq, Show)
+pub struct JsMeta {
+    pub stream: str,
+    pub consumer: str,
+    pub num_delivered: u64,
+    pub stream_seq: u64,
+    pub consumer_seq: u64,
+    pub timestamp_ns: u64,
+    pub num_pending: u64,
+}
+
+@derive(Eq)
+pub struct JsMessage {
+    pub meta: JsMeta,
+    pub ack_subject: str,
+    pub subject: str,
+    pub headers: Vec<Header>,
+    pub payload: Vec<u8>,
+}
+
+pub fn JsMessage.header(m: JsMessage, name: str) -> Option<str> {
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn JsMessage.payload_text(m: JsMessage) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(m.payload.view_of())?
+}
+
+@derive(Copy, Eq, Show)
+pub struct PullOptions {
+    pub batch: u64 = 1u64,
+    pub expires_ns: Option<u64> = .None,
+    pub no_wait: bool = true,
+    pub max_bytes: Option<u64> = .None,
+}
+
+@derive(Eq)
+pub struct StoredMessage {
+    pub stream: str,
+    pub seq: u64,
+    pub subject: str,
+    pub timestamp: str,
+    pub headers: Vec<Header>,
+    pub payload: Vec<u8>,
+}
+
+pub fn StoredMessage.header(m: StoredMessage, name: str) -> Option<str> {
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn StoredMessage.payload_text(m: StoredMessage) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(m.payload.view_of())?
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamState {
+    pub messages: u64,
+    pub bytes: u64,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub consumer_count: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConsumerState {
+    pub num_ack_pending: u64,
+    pub num_pending: u64,
+    pub num_redelivered: u64,
+    pub delivered_stream_seq: u64,
+    pub ack_floor_stream_seq: u64,
+}
+
+pub fn parse_ack_subject(reply_to: str) -> JsMeta fails { NatsError } {
+    let parts = reply_to.split(".")
+    // v1 (9 tokens):  $$JS.ACK.<stream>.<consumer>.<deliv>.<sseq>.<cseq>.<ts>.<pending>
+    // v2 (11/12):     $$JS.ACK.<domain>.<acc_hash>.<stream>.<consumer>.<deliv>.<sseq>.<cseq>.<ts>.<pending>[.<token>]
+    if parts.len() < 9u64 || parts[0u64] != "$$JS" || parts[1u64] != "ACK" {
+        fail NatsError.Protocol { message: "invalid JetStream ack subject: ${reply_to}" }
+    }
+    let base: u64 = if parts.len() == 9u64 {
+        2u64
+    } else if parts.len() == 11u64 || parts.len() == 12u64 {
+        4u64
+    } else {
+        fail NatsError.Protocol { message: "unsupported JetStream ack subject token count: ${reply_to}" }
+    }
+    let stream = parts[base].clone()
+    let consumer = parts[base + 1u64].clone()
+    let num_delivered = parse_js_u64(parts[base + 2u64], "num_delivered")?
+    let stream_seq = parse_js_u64(parts[base + 3u64], "stream_seq")?
+    let consumer_seq = parse_js_u64(parts[base + 4u64], "consumer_seq")?
+    let timestamp_ns = parse_js_u64(parts[base + 5u64], "timestamp_ns")?
+    let num_pending = parse_js_u64(parts[base + 6u64], "num_pending")?
+    JsMeta {
+        stream,
+        consumer,
+        num_delivered,
+        stream_seq,
+        consumer_seq,
+        timestamp_ns,
+        num_pending,
+    }
+}
+
+priv fn parse_js_u64(s: str, label: str) -> u64 fails { NatsError } {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail NatsError.Protocol { message: "invalid JetStream ${label}: ${s}" },
+        std.Overflow { .. } => fail NatsError.Protocol { message: "overflow JetStream ${label}: ${s}" },
+    }
+}
+
+priv fn check_js_api_error(root: std.json.DocNode) fails { NatsError } {
+    if root.get("error") is .Some(err_node) {
+        if err_node.is_object() {
+            let code = js_opt_u64(err_node, "code") ?? 500u64
+            let err_code = js_opt_u64(err_node, "err_code") ?? 0u64
+            let description = js_opt_str(err_node, "description") ?? "unknown JetStream error"
+            if code == 404u64 || err_code == 10037u64 || err_code == 10057u64 {
+                fail NatsError.NotFound
+            }
+            fail NatsError.JetStream { code, err_code, description }
+        }
+    }
+}
+
+priv fn js_opt_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn js_opt_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn js_opt_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+pub fn Client.js_publish(
+    mut c: Client,
+    subject: str,
+    payload: [u8],
+    opts: JsPublishOptions = JsPublishOptions {},
+) -> PubAck needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let hdrs = Vec.new<Header>()
+    for h in opts.headers {
+        hdrs.push(h.clone())
+    }
+    if opts.msg_id is .Some(id) {
+        hdrs.push(Header { name: "Nats-Msg-Id", value: id.clone() })
+    }
+    if opts.expected_stream is .Some(st) {
+        hdrs.push(Header { name: "Nats-Expected-Stream", value: st.clone() })
+    }
+    if opts.expected_last_subject_seq is .Some(seq) {
+        hdrs.push(Header { name: "Nats-Expected-Last-Subject-Sequence", value: "${seq}" })
+    }
+    if opts.expected_last_seq is .Some(seq) {
+        hdrs.push(Header { name: "Nats-Expected-Last-Sequence", value: "${seq}" })
+    }
+
+    let reply = c.request(subject, hdrs, payload)?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid PubAck JSON" },
+    }
+    let root = doc.root()
+    check_js_api_error(root)?
+    let .Some(stream) = js_opt_str(root, "stream") else {
+        fail NatsError.Json { message: "PubAck missing stream" }
+    }
+    let .Some(seq) = js_opt_u64(root, "seq") else {
+        fail NatsError.Json { message: "PubAck missing seq" }
+    }
+    let duplicate = js_opt_bool(root, "duplicate") ?? false
+    PubAck { stream, seq, duplicate }
+}
+
+priv fn unsubscribe_quiet(
+    mut c: Client,
+    sid: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let _ = try { c.unsubscribe(sid, .None)?; true } catch {
+        NatsError.Closed
+        | NatsError.Io { .. }
+        | NatsError.Tls { .. }
+        | NatsError.Timeout
+        | NatsError.Protocol { .. }
+        | NatsError.Server { .. }
+        | NatsError.InvalidUrl { .. }
+        | NatsError.NoResponders
+        | NatsError.NotFound
+        | NatsError.JetStream { .. }
+        | NatsError.Json { .. } => false,
+    }
+}
+
+pub fn Client.js_pull_fetch(
+    mut c: Client,
+    stream: str,
+    consumer: str,
+    opts: PullOptions = PullOptions {},
+) -> Vec<JsMessage> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let batch = if opts.batch == 0u64 { 1u64 } else { opts.batch }
+    // Always include a server-side `expires` even with `no_wait: true` so a partial batch
+    // blocked by `max_ack_pending` retires promptly on the broker (with 408) instead of
+    // hanging without a terminal status and leaking a server-side pull request.
+    let eff_expires_ns = opts.expires_ns ?? (if opts.no_wait { 50000000u64 } else { 1000000000u64 })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("batch", batch)
+    if opts.no_wait {
+        w.field_bool("no_wait", true)
+    }
+    w.field_u64("expires", eff_expires_ns)
+    if opts.max_bytes is .Some(mb) {
+        w.field_u64("max_bytes", mb)
+    }
+    w.end_object()
+    let req_payload = w.finish_bytes()
+
+    let inbox = c.new_inbox()
+    let sid = c.subscribe(inbox, .None)?
+    let req_subject = "$$JS.API.CONSUMER.MSG.NEXT.${stream}.${consumer}"
+    let pub_res: Result<(), NatsError> = try {
+        c.publish_with(req_subject, .Some(inbox), Vec.new<Header>(), req_payload.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match move pub_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            unsubscribe_quiet(mut c, sid)
+            fail move e
+        },
+    }
+
+    // Bound the entire pull operation by a single overall deadline (not per-message).
+    let overall_budget_ns = eff_expires_ns + 2000000000u64
+    let overall_deadline_ns = std.sys.Clock.now() + overall_budget_ns
+
+    let out = Vec.new<JsMessage>()
+    while out.len() < batch {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= overall_deadline_ns {
+            if !out.is_empty() {
+                break
+            }
+            unsubscribe_quiet(mut c, sid)
+            fail NatsError.Timeout
+        }
+        let rem_ns = overall_deadline_ns - now_ns
+        let msg_res: Result<Message, NatsError> = try {
+            .Ok(c.next_msg_for_sid_timeout(sid, rem_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        let msg = match move msg_res {
+            .Ok(m) => move m,
+            .Err(err) => {
+                // Preserve any messages already fetched before the pull deadline elapsed.
+                if err is .Timeout && !out.is_empty() {
+                    break
+                }
+                unsubscribe_quiet(mut c, sid)
+                fail move err
+            },
+        }
+        if msg.status is .Some(code) {
+            if code == 100u64 {
+                // Idle heartbeat / flow control; keep waiting within overall_deadline_ns.
+                continue
+            }
+            if code == 404u64 || code == 408u64 {
+                // No messages available, batch expired, or pull saturated by max_ack_pending.
+                break
+            }
+            if code == 503u64 {
+                unsubscribe_quiet(mut c, sid)
+                fail NatsError.NoResponders
+            }
+            let desc = msg.status_desc ?? "pull status"
+            unsubscribe_quiet(mut c, sid)
+            fail NatsError.JetStream { code, err_code: 0u64, description: desc }
+        }
+        let .Some(ack_subject) = msg.reply_to else {
+            unsubscribe_quiet(mut c, sid)
+            fail NatsError.Protocol { message: "JetStream delivery missing reply-to ack subject" }
+        }
+        let meta_res: Result<JsMeta, NatsError> = try {
+            .Ok(parse_ack_subject(ack_subject)?)
+        } catch {
+            e => .Err(e),
+        }
+        let meta = match meta_res {
+            .Ok(m) => m,
+            .Err(e) => {
+                unsubscribe_quiet(mut c, sid)
+                fail e
+            },
+        }
+        out.push(JsMessage {
+            meta,
+            ack_subject,
+            subject: msg.subject,
+            headers: msg.headers,
+            payload: msg.payload,
+        })
+    }
+    unsubscribe_quiet(mut c, sid)
+    out
+}
+
+pub fn Client.js_ack(mut c: Client, ack_subject: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    c.publish(ack_subject, std.bytes.of_str("+ACK").view_of())?
+}
+
+pub fn Client.js_ack_sync(mut c: Client, ack_subject: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let reply = c.request(ack_subject, Vec.new<Header>(), std.bytes.of_str("+ACK").view_of())?
+    if reply.status is .Some(code) {
+        if code != 200u64 {
+            let desc = reply.status_desc ?? "ack failed"
+            fail NatsError.JetStream { code, err_code: 0u64, description: desc }
+        }
+    }
+    if !reply.payload.is_empty() {
+        let body = try { std.text.from_utf8_slice(reply.payload.view_of())? } catch {
+            std.Malformed { .. } => fail NatsError.Protocol { message: "non-UTF8 JetStream ack reply" },
+        }
+        let trimmed = body.trim()
+        if trimmed.starts_with("-ERR") {
+            fail NatsError.Server { message: trimmed }
+        }
+    }
+}
+
+pub fn Client.js_nak(mut c: Client, ack_subject: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    c.publish(ack_subject, std.bytes.of_str("-NAK").view_of())?
+}
+
+pub fn Client.js_nak_delay(
+    mut c: Client,
+    ack_subject: str,
+    delay_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let body = "-NAK {\"delay\":${delay_ns}}"
+    c.publish(ack_subject, std.bytes.of_str(body).view_of())?
+}
+
+pub fn Client.js_in_progress(mut c: Client, ack_subject: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    c.publish(ack_subject, std.bytes.of_str("+WPI").view_of())?
+}
+
+pub fn Client.js_term(mut c: Client, ack_subject: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    c.publish(ack_subject, std.bytes.of_str("+TERM").view_of())?
+}
+
+pub fn Client.js_term_sync(mut c: Client, ack_subject: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let reply = c.request(ack_subject, Vec.new<Header>(), std.bytes.of_str("+TERM").view_of())?
+    if reply.status is .Some(code) {
+        if code != 200u64 {
+            let desc = reply.status_desc ?? "term failed"
+            fail NatsError.JetStream { code, err_code: 0u64, description: desc }
+        }
+    }
+    if !reply.payload.is_empty() {
+        let body = try { std.text.from_utf8_slice(reply.payload.view_of())? } catch {
+            std.Malformed { .. } => fail NatsError.Protocol { message: "non-UTF8 JetStream term reply" },
+        }
+        let trimmed = body.trim()
+        if trimmed.starts_with("-ERR") {
+            fail NatsError.Server { message: trimmed }
+        }
+    }
+}
+
+priv fn parse_direct_get_reply(move reply: Message) -> StoredMessage fails { NatsError } {
+    if reply.status is .Some(code) {
+        if code == 404u64 {
+            fail NatsError.NotFound
+        }
+        let desc = reply.status_desc ?? "direct get failed"
+        fail NatsError.JetStream { code, err_code: 0u64, description: desc }
+    }
+    let .Some(stream) = reply.header("Nats-Stream") else {
+        fail NatsError.Protocol { message: "Direct Get reply missing Nats-Stream header" }
+    }
+    let .Some(seq_str) = reply.header("Nats-Sequence") else {
+        fail NatsError.Protocol { message: "Direct Get reply missing Nats-Sequence header" }
+    }
+    let seq = parse_js_u64(seq_str, "Nats-Sequence")?
+    let .Some(subject) = reply.header("Nats-Subject") else {
+        fail NatsError.Protocol { message: "Direct Get reply missing Nats-Subject header" }
+    }
+    let timestamp = reply.header("Nats-Time-Stamp") ?? ""
+    StoredMessage {
+        stream,
+        seq,
+        subject,
+        timestamp,
+        headers: reply.headers,
+        payload: reply.payload,
+    }
+}
+
+pub fn Client.js_direct_get_seq(
+    mut c: Client,
+    stream: str,
+    seq: u64,
+) -> StoredMessage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", seq)
+    w.end_object()
+    let body = w.finish_bytes()
+    let subj = "$$JS.API.DIRECT.GET.${stream}"
+    let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
+    parse_direct_get_reply(move reply)?
+}
+
+pub fn Client.js_direct_get_last(
+    mut c: Client,
+    stream: str,
+    subject: str,
+) -> StoredMessage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("last_by_subj", subject)
+    w.end_object()
+    let body = w.finish_bytes()
+    let subj = "$$JS.API.DIRECT.GET.${stream}"
+    let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
+    parse_direct_get_reply(move reply)?
+}
+
+pub fn Client.js_direct_get_next(
+    mut c: Client,
+    stream: str,
+    start_seq: u64,
+    subject_filter: str,
+) -> StoredMessage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", start_seq)
+    w.field_str("next_by_subj", subject_filter)
+    w.end_object()
+    let body = w.finish_bytes()
+    let subj = "$$JS.API.DIRECT.GET.${stream}"
+    let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
+    parse_direct_get_reply(move reply)?
+}
+
+pub fn Client.js_delete_msg(
+    mut c: Client,
+    stream: str,
+    seq: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("seq", seq)
+    w.end_object()
+    let body = w.finish_bytes()
+    let subj = "$$JS.API.STREAM.MSG.DELETE.${stream}"
+    let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid delete response JSON" },
+    }
+    check_js_api_error(doc.root())?
+}
+
+pub fn Client.js_stream_state(
+    mut c: Client,
+    stream: str,
+) -> StreamState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let subj = "$$JS.API.STREAM.INFO.${stream}"
+    let reply = c.request(subj, Vec.new<Header>(), Vec.new<u8>().view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid stream info JSON" },
+    }
+    let root = doc.root()
+    check_js_api_error(root)?
+    let .Some(state) = root.get("state") else {
+        fail NatsError.Json { message: "stream info missing state" }
+    }
+    StreamState {
+        messages: js_opt_u64(state, "messages") ?? 0u64,
+        bytes: js_opt_u64(state, "bytes") ?? 0u64,
+        first_seq: js_opt_u64(state, "first_seq") ?? 0u64,
+        last_seq: js_opt_u64(state, "last_seq") ?? 0u64,
+        consumer_count: js_opt_u64(state, "consumer_count") ?? 0u64,
+    }
+}
+
+pub fn Client.js_consumer_state(
+    mut c: Client,
+    stream: str,
+    consumer: str,
+) -> ConsumerState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let subj = "$$JS.API.CONSUMER.INFO.${stream}.${consumer}"
+    let reply = c.request(subj, Vec.new<Header>(), Vec.new<u8>().view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid consumer info JSON" },
+    }
+    let root = doc.root()
+    check_js_api_error(root)?
+    let delivered_stream_seq = if root.get("delivered") is .Some(d) {
+        js_opt_u64(d, "stream_seq") ?? 0u64
+    } else {
+        0u64
+    }
+    let ack_floor_stream_seq = if root.get("ack_floor") is .Some(a) {
+        js_opt_u64(a, "stream_seq") ?? 0u64
+    } else {
+        0u64
+    }
+    ConsumerState {
+        num_ack_pending: js_opt_u64(root, "num_ack_pending") ?? 0u64,
+        num_pending: js_opt_u64(root, "num_pending") ?? 0u64,
+        num_redelivered: js_opt_u64(root, "num_redelivered") ?? 0u64,
+        delivered_stream_seq,
+        ack_floor_stream_seq,
+    }
+}
+
+pub fn Client.js_create_pull_consumer(
+    mut c: Client,
+    stream: str,
+    durable: str,
+    filter_subjects: Vec<str>,
+    ack_wait_ns: u64 = 30000000000u64,
+    max_ack_pending: Option<u64> = .None,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("stream_name", stream)
+    w.key("config")
+    w.begin_object()
+    w.field_str("durable_name", durable)
+    w.field_str("ack_policy", "explicit")
+    w.field_str("deliver_policy", "all")
+    w.field_str("replay_policy", "instant")
+    w.field_u64("ack_wait", ack_wait_ns)
+    if max_ack_pending is .Some(mp) {
+        w.field_u64("max_ack_pending", mp)
+    }
+    if !filter_subjects.is_empty() {
+        w.key("filter_subjects")
+        w.begin_array()
+        for f in filter_subjects {
+            w.str(f)
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    let body = w.finish_bytes()
+    let subj = "$$JS.API.CONSUMER.CREATE.${stream}.${durable}"
+    let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid consumer create response JSON" },
+    }
+    check_js_api_error(doc.root())?
+}
+
+pub fn Client.js_delete_consumer(
+    mut c: Client,
+    stream: str,
+    consumer: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let subj = "$$JS.API.CONSUMER.DELETE.${stream}.${consumer}"
+    let reply = c.request(subj, Vec.new<Header>(), Vec.new<u8>().view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid consumer delete response JSON" },
+    }
+    check_js_api_error(doc.root())?
+}
+
+test "parse_ack_subject handles v1 and v2 formats" {
+    let m1 = parse_ack_subject("$$JS.ACK.EVENTS.worker.1.4711.12.1735653600000000000.3")?
+    assert m1.stream == "EVENTS"
+    assert m1.consumer == "worker"
+    assert m1.num_delivered == 1u64
+    assert m1.stream_seq == 4711u64
+    assert m1.consumer_seq == 12u64
+    assert m1.timestamp_ns == 1735653600000000000u64
+    assert m1.num_pending == 3u64
+
+    let m2 = parse_ack_subject("$$JS.ACK.dom.acc.EVENTS.worker.2.4712.13.1735653600000000000.0.tok")?
+    assert m2.stream == "EVENTS"
+    assert m2.consumer == "worker"
+    assert m2.num_delivered == 2u64
+    assert m2.stream_seq == 4712u64
+    assert m2.consumer_seq == 13u64
+    assert m2.num_pending == 0u64
+}

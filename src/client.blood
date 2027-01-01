@@ -1,0 +1,1222 @@
+namespace nats
+
+pub struct Endpoint {
+    pub host: str,
+    pub port: u16,
+    pub tls: bool = false,
+    pub user: Option<str>,
+    pub pass: Option<str>,
+    pub auth_token: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct TlsOptions {
+    pub ca_file: Option<str> = .None,
+    pub server_name: Option<str> = .None,
+}
+
+// Static NATS client authentication (deliberately does not derive Show to avoid
+// accidental secret logging).
+@derive(Eq)
+pub struct Auth {
+    pub user: Option<str> = .None,
+    pub pass: Option<str> = .None,
+    pub auth_token: Option<str> = .None,
+}
+
+// Parses a static NATS credential file supporting either:
+//   - key=value lines (`user=`, `pass=`/`password=`, `token=`/`auth_token=`)
+//   - a single bare token line
+// Blank lines and lines starting with `#` are ignored.
+pub fn parse_auth(raw: str) -> Auth fails { NatsError } {
+    let user: Option<str> = .None
+    let pass: Option<str> = .None
+    let auth_token: Option<str> = .None
+    let bare_lines = Vec.new<str>()
+
+    for line_raw in raw.split("\n") {
+        let line = line_raw.trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let eq: Option<u64> = try { .Some(line.find("=")?) } catch { NotFound => .None }
+        match eq {
+            .Some(idx) => {
+                let k_v: view str = line[0u64..idx]
+                let v_v: view str = line[(idx + 1u64)..line.len()]
+                let key = k_v.to_owned().trim()
+                let val = v_v.to_owned().trim()
+                if val.is_empty() {
+                    fail NatsError.Protocol { message: "empty value for '${key}' in NATS credentials" }
+                }
+                if key == "user" || key == "username" {
+                    user = .Some(val)
+                } else if key == "pass" || key == "password" {
+                    pass = .Some(val)
+                } else if key == "token" || key == "auth_token" {
+                    auth_token = .Some(val)
+                } else {
+                    fail NatsError.Protocol { message: "unknown key '${key}' in NATS credentials" }
+                }
+            },
+            .None => {
+                bare_lines.push(line)
+            },
+        }
+    }
+
+    if !bare_lines.is_empty() {
+        if user is .Some(_) || pass is .Some(_) || auth_token is .Some(_) || bare_lines.len() > 1u64 {
+            fail NatsError.Protocol { message: "malformed NATS credentials file" }
+        }
+        return Auth { auth_token: .Some(bare_lines[0u64].clone()) }
+    }
+
+    if auth_token is .Some(_) && (user is .Some(_) || pass is .Some(_)) {
+        fail NatsError.Protocol { message: "NATS credentials cannot mix token with user/password" }
+    }
+    if user is .None && pass is .None && auth_token is .None {
+        fail NatsError.Protocol { message: "empty NATS credentials file" }
+    }
+    Auth { user, pass, auth_token }
+}
+
+pub fn load_auth_file(path: str) -> Auth needs { std.sys.Fs } fails { NatsError } {
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail NatsError.Io { message: "failed to read NATS credentials file '${path}'" },
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => fail NatsError.Protocol { message: "NATS credentials file '${path}' is not valid UTF-8" },
+    }
+    parse_auth(text)?
+}
+
+// Redacts any userinfo (`user:pass@` or `token@`) from a NATS URL for safe diagnostics.
+pub fn redact_url(raw: str) -> str {
+    let s = raw.trim()
+    let scheme_prefix = ""
+    let rest = s.clone()
+    let sep: Option<u64> = try { .Some(s.find("://")?) } catch { NotFound => .None }
+    if sep is .Some(idx) {
+        let p_v: view str = s[0u64..(idx + 3u64)]
+        let r_v: view str = s[(idx + 3u64)..s.len()]
+        scheme_prefix = p_v.to_owned()
+        rest = r_v.to_owned()
+    }
+    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound => .None }
+    let authority = match slash {
+        .Some(idx) => {
+            let a_v: view str = rest[0u64..idx]
+            a_v.to_owned()
+        },
+        .None => rest.clone(),
+    }
+    let suffix = match slash {
+        .Some(idx) => {
+            let t_v: view str = rest[idx..rest.len()]
+            t_v.to_owned()
+        },
+        .None => "",
+    }
+    let at_pos: Option<u64> = try { .Some(authority.find("@")?) } catch { NotFound => .None }
+    match at_pos {
+        .Some(idx) => {
+            let host_v: view str = authority[(idx + 1u64)..authority.len()]
+            "${scheme_prefix}<redacted>@${host_v.to_owned()}${suffix}"
+        },
+        .None => s.clone(),
+    }
+}
+
+pub fn parse_url(raw: str) -> Endpoint fails { NatsError } {
+    let safe_raw = redact_url(raw)
+    let rest = raw.trim()
+    let use_tls = false
+    if rest.starts_with("nats://") {
+        let v: view str = rest[7u64..rest.len()]
+        rest = v.to_owned()
+    } else if rest.starts_with("tls://") {
+        let v: view str = rest[6u64..rest.len()]
+        rest = v.to_owned()
+        use_tls = true
+    } else if rest.starts_with("nats+tls://") {
+        let v: view str = rest[11u64..rest.len()]
+        rest = v.to_owned()
+        use_tls = true
+    } else if rest.contains("://") {
+        fail NatsError.InvalidUrl {
+            message: "unsupported scheme in ${safe_raw} (expected nats://, tls://, or nats+tls://)",
+        }
+    }
+    // Strip any trailing path
+    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound => .None }
+    if slash is .Some(idx) {
+        let v: view str = rest[0u64..idx]
+        rest = v.to_owned()
+    }
+
+    let user: Option<str> = .None
+    let pass: Option<str> = .None
+    let auth_token: Option<str> = .None
+    let at_pos: Option<u64> = try { .Some(rest.find("@")?) } catch { NotFound => .None }
+    if at_pos is .Some(idx) {
+        let cred_v: view str = rest[0u64..idx]
+        let cred = cred_v.to_owned()
+        let host_v: view str = rest[(idx + 1u64)..rest.len()]
+        rest = host_v.to_owned()
+        let colon: Option<u64> = try { .Some(cred.find(":")?) } catch { NotFound => .None }
+        match colon {
+            .Some(cidx) => {
+                let u_v: view str = cred[0u64..cidx]
+                let p_v: view str = cred[(cidx + 1u64)..cred.len()]
+                user = .Some(u_v.to_owned())
+                pass = .Some(p_v.to_owned())
+            },
+            .None => {
+                if !cred.is_empty() {
+                    auth_token = .Some(cred)
+                }
+            },
+        }
+    }
+
+    if rest.is_empty() {
+        fail NatsError.InvalidUrl { message: "empty host in ${safe_raw}" }
+    }
+
+    let host = rest.clone()
+    let port: u16 = 4222u16
+    if rest.starts_with("[") {
+        let close = try { rest.find("]")? } catch {
+            NotFound => fail NatsError.InvalidUrl { message: "unterminated IPv6 host in ${safe_raw}" },
+        }
+        let h_v: view str = rest[1u64..close]
+        host = h_v.to_owned()
+        if close + 1u64 < rest.len() {
+            let tail_v: view str = rest[(close + 1u64)..rest.len()]
+            let tail = tail_v.to_owned()
+            if !tail.starts_with(":") {
+                fail NatsError.InvalidUrl { message: "invalid IPv6 port in ${safe_raw}" }
+            }
+            let p_v: view str = tail[1u64..tail.len()]
+            port = parse_port(p_v.to_owned(), safe_raw)?
+        }
+    } else {
+        let colon: Option<u64> = try { .Some(rest.find(":")?) } catch { NotFound => .None }
+        if colon is .Some(idx) {
+            let h_v: view str = rest[0u64..idx]
+            let p_v: view str = rest[(idx + 1u64)..rest.len()]
+            host = h_v.to_owned()
+            port = parse_port(p_v.to_owned(), safe_raw)?
+        }
+    }
+    if host.is_empty() {
+        fail NatsError.InvalidUrl { message: "missing host in ${safe_raw}" }
+    }
+    Endpoint { host, port, tls: use_tls, user, pass, auth_token }
+}
+
+priv fn parse_port(s: str, safe_raw: str) -> u16 fails { NatsError } {
+    let n = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail NatsError.InvalidUrl { message: "invalid port in ${safe_raw}" },
+        std.Overflow { .. } => fail NatsError.InvalidUrl { message: "port out of range in ${safe_raw}" },
+    }
+    if n == 0u64 || n > 65535u64 {
+        fail NatsError.InvalidUrl { message: "port out of range in ${safe_raw}" }
+    }
+    n.to_u16()
+}
+
+priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { NatsError } {
+    let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    if parsed is .Some(addr) {
+        return addr
+    }
+    let hosts = try { std.sys.Dns.resolve(host)? } catch {
+        _ => fail NatsError.InvalidUrl { message: "DNS resolution failed for ${host}" },
+    }
+    let addrs = try { std.sys.SocketAddr.from_dns(hosts, port)? } catch {
+        std.Malformed { .. } => fail NatsError.InvalidUrl { message: "invalid DNS address for ${host}" },
+    }
+    if addrs.is_empty() {
+        fail NatsError.InvalidUrl { message: "no addresses resolved for ${host}" }
+    }
+    addrs[0u64]
+}
+
+priv const DEFAULT_IO_TIMEOUT_NS: u64 = 5000000000u64
+priv const TOKEN_NATS_FD: u64 = 1u64
+
+priv fn is_safe_inbox_segment(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv linear enum Transport {
+    Plain { fd: std.os.Fd },
+    Tls { stream: tls.io.Stream },
+}
+
+priv fn transport_raw_fd(t: Transport) -> i32 {
+    match t {
+        .Plain { fd } => fd.borrow().raw_fd(),
+        .Tls { stream } => stream.borrow_fd().raw_fd(),
+    }
+}
+
+priv fn transport_close(move t: Transport) needs { std.sys.Net, tls.Tls } {
+    match move t {
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Tls { stream } => {
+            let _ = stream.shutdown_write().close()
+        },
+    }
+}
+
+priv fn close_opt_transport(move t: Option<Transport>) needs { std.sys.Net, tls.Tls } {
+    match move t {
+        .Some(inner) => transport_close(move inner),
+        .None => {},
+    }
+}
+
+priv fn format_tls_error(err: tls.Error) -> str {
+    match err {
+        .Cert { fault, depth } => "certificate verification failed (${fault} at depth ${depth})",
+        .Alert { code, at } => "TLS alert ${code} during ${at}",
+        .Protocol { rule, at } => "TLS protocol error ${rule} during ${at}",
+        .Truncated { at } => "TLS connection truncated during ${at}",
+        .Io { fault } => "TLS socket I/O error (${fault.kind})",
+        .Disabled => "TLS service is disabled",
+    }
+}
+
+priv fn load_trust_store(ca_file: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { NatsError } {
+    match ca_file {
+        .Some(path) => {
+            let pem = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { .. } => fail NatsError.Tls { message: "failed to read CA file '${path}'" },
+            }
+            let store = try { tls.TrustStore.from_pem(pem.view_of())? } catch {
+                err => fail NatsError.Tls { message: "invalid CA PEM '${path}': ${format_tls_error(err)}" },
+            }
+            if store.len() == 0u64 {
+                fail NatsError.Tls { message: "no valid CA certificates found in '${path}'" }
+            }
+            store
+        },
+        .None => {
+            try { tls.TrustStore.system()? } catch {
+                err => fail NatsError.Tls { message: "failed to load system trust store: ${format_tls_error(err)}" },
+            }
+        },
+    }
+}
+
+priv fn upgrade_to_tls(
+    move fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    host: str,
+    tls_opts: TlsOptions,
+    timeout_ns: u64,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { NatsError } {
+    let sni_host = tls_opts.server_name ?? host.clone()
+    let server_name_res: Result<tls.ServerName, NatsError> = try {
+        .Ok(tls.ServerName.parse(sni_host)?)
+    } catch {
+        tls.BadServerName { .. } => .Err(NatsError.Tls { message: "invalid TLS server name '${sni_host}'" }),
+    }
+    let server_name = match server_name_res {
+        .Ok(sn) => sn,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+
+    let roots_res: Result<tls.TrustStore, NatsError> = try {
+        .Ok(load_trust_store(tls_opts.ca_file)?)
+    } catch {
+        e => .Err(e),
+    }
+    let roots = match move roots_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+
+    let seed_res: Result<Vec<u8>, NatsError> = try {
+        .Ok(std.sys.Random.bytes(32u64)?)
+    } catch {
+        std.os.Errno { .. } => .Err(NatsError.Io { message: "random bytes failed for TLS handshake" }),
+    }
+    let seed_bytes = match seed_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    if seed_bytes.len() != 32u64 {
+        std.sys.Net.close_quiet(move fd)
+        fail NatsError.Io { message: "short random seed for TLS handshake" }
+    }
+    let seed = tls.array32(seed_bytes.view_of())
+    let wall_now = std.sys.Clock.wall()
+
+    // Handshake.client_manual takes ownership of fd and closes it on error.
+    let hs = try {
+        tls.io.Handshake.client_manual(
+            tls.ClientConfig { server_name, roots },
+            move fd,
+            seed,
+            wall_now,
+        )?
+    } catch {
+        err => fail NatsError.Tls { message: format_tls_error(err) },
+    }
+
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    loop (cur_hs: tls.io.Handshake = hs) {
+        let adv_res: Result<tls.io.Drive, tls.Error> = try {
+            .Ok(cur_hs.advance()?)
+        } catch {
+            err => .Err(err),
+        }
+        match move adv_res {
+            .Ok(.Open { stream }) => {
+                // Flush any remaining handshake Finished ciphertext before returning.
+                let flush_res = flush_tls_stream(mut stream, mut poller, deadline_ns)
+                match flush_res {
+                    .Ok(()) => return stream,
+                    .Err(e) => {
+                        stream.close()
+                        fail e
+                    },
+                }
+            },
+            .Ok(.Waiting { hs: next_hs }) => {
+                let interest = if next_hs.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let raw_fd = next_hs.borrow_fd().raw_fd()
+                let wait_res: Result<(), NatsError> = try {
+                    wait_raw_fd_ready(mut poller, raw_fd, interest, deadline_ns)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                match wait_res {
+                    .Ok(()) => continue(next_hs),
+                    .Err(e) => {
+                        next_hs.close()
+                        fail e
+                    },
+                }
+            },
+            .Err(err) => {
+                // Handshake.advance closes the handshake & socket before returning Err.
+                fail NatsError.Tls { message: format_tls_error(err) }
+            },
+        }
+    }
+}
+
+priv fn flush_tls_stream(
+    mut stream: tls.io.Stream,
+    mut poller: std.sys.Poller,
+    deadline_ns: u64,
+) -> Result<(), NatsError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    while stream.wants_write() {
+        match stream.flush() {
+            .Done => return .Ok(()),
+            .Pending => {
+                let raw_fd = stream.borrow_fd().raw_fd()
+                let w: Result<(), NatsError> = try {
+                    wait_raw_fd_ready(mut poller, raw_fd, std.sys.Interest.of(.Writable), deadline_ns)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                if w is .Err(e) {
+                    return .Err(e)
+                }
+            },
+            .Failed { error } => return .Err(NatsError.Tls { message: format_tls_error(error) }),
+        }
+    }
+    .Ok(())
+}
+
+pub linear struct Client {
+    transport: Option<Transport>,
+    poller: std.sys.Poller,
+    tls_active: bool,
+    pub info: ServerInfo,
+    decoder: FrameDecoder,
+    next_sid: u64,
+    inbox_prefix: str,
+    next_inbox: u64,
+    queued: Vec<Message>,
+    io_timeout_ns: u64,
+}
+
+pub fn Client.is_tls(c: Client) -> bool {
+    c.tls_active
+}
+
+pub fn Client.connect(
+    url: str,
+    name: Option<str> = .None,
+) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { NatsError } {
+    Client.connect_with_options(url, name, .None, TlsOptions {})?
+}
+
+pub fn Client.connect_with_auth(
+    url: str,
+    name: Option<str> = .None,
+    auth: Option<Auth> = .None,
+) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { NatsError } {
+    Client.connect_with_options(url, name, auth, TlsOptions {})?
+}
+
+pub fn Client.connect_with_options(
+    url: str,
+    name: Option<str> = .None,
+    auth: Option<Auth> = .None,
+    tls_opts: TlsOptions = TlsOptions {},
+) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { NatsError } {
+    let ep = parse_url(url)?
+    let safe_url = redact_url(url)
+    let addr = resolve_addr(ep.host, ep.port)?
+    let connect_timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
+    let fd = try { std.sys.Net.connect(addr, .Some(connect_timeout))? } catch {
+        std.sys.IoError { .. } => fail NatsError.Io { message: "connect failed to ${safe_url}" },
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move fd)
+        fail NatsError.Io { message: "failed to configure nonblocking socket for ${safe_url}" }
+    }
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move fd)
+            fail NatsError.Io { message: "failed to open socket poller" }
+        },
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(
+            mut poller,
+            fd.borrow().raw_fd(),
+            std.sys.Token { raw: TOKEN_NATS_FD },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move fd)
+        fail NatsError.Io { message: "failed to register socket poller" }
+    }
+
+    let rnd = try { std.sys.Random.bytes(8u64)? } catch {
+        std.os.Errno { .. } => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move fd)
+            fail NatsError.Io { message: "random bytes failed" }
+        },
+    }
+
+    let eff_user = ep.user.clone()
+    let eff_pass = ep.pass.clone()
+    let eff_token = ep.auth_token.clone()
+    if auth is .Some(a) {
+        if a.auth_token is .Some(t) {
+            eff_user = .None
+            eff_pass = .None
+            eff_token = .Some(t.clone())
+        } else if a.user is .Some(_) || a.pass is .Some(_) {
+            eff_user = a.user.clone()
+            eff_pass = a.pass.clone()
+            eff_token = .None
+        }
+    }
+
+    // Scope reply inboxes under _INBOX.<user>.<rand> when authenticating by username
+    // so per-identity NATS ACLs can isolate request/reply traffic.
+    let rand_hex = std.enc.hex_str(rnd.view_of())
+    let inbox_prefix = match eff_user {
+        .Some(u) => if is_safe_inbox_segment(u) {
+            "_INBOX.${u}.${rand_hex}"
+        } else {
+            "_INBOX.${rand_hex}"
+        },
+        .None => "_INBOX.${rand_hex}",
+    }
+
+    let decoder = FrameDecoder.new()
+    // Read initial INFO banner from server with deadline.
+    let info_opt = try { read_initial_info(fd, mut poller, mut decoder, DEFAULT_IO_TIMEOUT_NS)? } catch {
+        e => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+
+    if ep.tls && !info_opt.tls_required && !info_opt.tls_available {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(move fd)
+        fail NatsError.Tls { message: "server at ${safe_url} does not advertise TLS support" }
+    }
+
+    let use_tls = ep.tls || info_opt.tls_required
+    let transport: Transport = if use_tls {
+        if decoder.remaining_len() > 0u64 {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Net.close_quiet(move fd)
+            fail NatsError.Protocol { message: "unexpected trailing plaintext bytes before NATS TLS upgrade" }
+        }
+        let stream = try {
+            upgrade_to_tls(move fd, mut poller, ep.host, tls_opts, DEFAULT_IO_TIMEOUT_NS)?
+        } catch {
+            e => {
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                fail e
+            },
+        }
+        Transport.Tls { stream }
+    } else {
+        Transport.Plain { fd }
+    }
+
+    let c = Client {
+        transport: .Some(move transport),
+        poller,
+        tls_active: use_tls,
+        info: info_opt,
+        decoder,
+        next_sid: 1u64,
+        inbox_prefix,
+        next_inbox: 1u64,
+        queued: Vec.new<Message>(),
+        io_timeout_ns: DEFAULT_IO_TIMEOUT_NS,
+    }
+
+    let opts = ConnectOptions {
+        name: name.clone(),
+        user: eff_user,
+        pass: eff_pass,
+        auth_token: eff_token,
+        tls_required: use_tls,
+    }
+    let conn_frame = encode_connect(opts)
+    let ping_frame = encode_ping()
+    let init_buf = std.bytes.Bytes.new()
+    init_buf.push_bytes(conn_frame.view_of())
+    init_buf.push_bytes(ping_frame.view_of())
+
+    let send_ok = try {
+        c.write_all(init_buf.view_of())?
+        c.wait_for_pong()?
+        true
+    } catch {
+        e => {
+            c.close()
+            fail e
+        },
+    }
+    let _ = send_ok
+    c
+}
+
+priv fn wait_raw_fd_ready(
+    mut poller: std.sys.Poller,
+    raw_fd: i32,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { NatsError } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        fail NatsError.Timeout
+    }
+    let rem_ns = deadline_ns - now
+    let _ = try {
+        std.sys.Poll.modify(mut poller, raw_fd, std.sys.Token { raw: TOKEN_NATS_FD }, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => fail NatsError.Io { message: "socket poll modify failed" },
+    }
+    let events = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))? } catch {
+        std.sys.IoError { .. } => fail NatsError.Io { message: "socket poll wait failed" },
+    }
+    if n == 0u64 {
+        fail NatsError.Timeout
+    }
+}
+
+priv fn read_initial_info(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut decoder: FrameDecoder,
+    timeout_ns: u64,
+) -> ServerInfo needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { NatsError } {
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    while true {
+        if decoder.next_frame()? is .Some(frame) {
+            match frame {
+                .Info(info) => return info,
+                .Err(msg) => fail NatsError.Server { message: msg },
+                _ => fail NatsError.Protocol { message: "expected initial INFO frame from server" },
+            }
+        }
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let r: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut chunk, 4096u64)?)
+        } catch {
+            e => .Err(e),
+        }
+        match r {
+            .Ok(0u64) => fail NatsError.Closed,
+            .Ok(_) => decoder.push(chunk.view_of()),
+            .Err(io_err) => {
+                if io_err.kind == .WouldBlock {
+                    wait_raw_fd_ready(mut poller, fd.borrow().raw_fd(), std.sys.Interest.of(.Readable), deadline_ns)?
+                } else {
+                    fail NatsError.Io { message: "recv failed waiting for INFO" }
+                }
+            },
+        }
+    }
+    fail NatsError.Closed
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Client { transport, poller, .. } = move c
+    let p = poller
+    if transport is .Some(t) {
+        let raw_fd = transport_raw_fd(t)
+        let _ = try { std.sys.Poll.deregister(mut p, raw_fd)?; true } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut p)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    close_opt_transport(move transport)
+}
+
+pub fn Client.set_timeout_ns(mut c: Client, timeout_ns: u64) {
+    if timeout_ns > 0u64 {
+        c.io_timeout_ns = timeout_ns
+    }
+}
+
+priv fn transport_write_all(
+    move t: Transport,
+    mut poller: std.sys.Poller,
+    bytes: [u8],
+    deadline_ns: u64,
+) -> (Transport, Result<(), NatsError>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if bytes.len == 0u64 {
+        return (move t, .Ok(()))
+    }
+    match move t {
+        .Plain { fd } => {
+            let tx = std.bytes.Bytes.with_capacity(bytes.len)
+            tx.push_bytes(bytes)
+            let off: u64 = 0u64
+            while off < tx.len() {
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.send_from(fd, tx, off)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match r {
+                    .Ok(0u64) => {
+                        let w: Result<(), NatsError> = try {
+                            wait_raw_fd_ready(mut poller, fd.borrow().raw_fd(), std.sys.Interest.of(.Writable), deadline_ns)?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e),
+                        }
+                        if w is .Err(e) {
+                            return (.Plain { fd }, .Err(e))
+                        }
+                    },
+                    .Ok(n) => {
+                        off = off + n
+                    },
+                    .Err(io_err) => {
+                        if io_err.kind == .WouldBlock {
+                            let w: Result<(), NatsError> = try {
+                                wait_raw_fd_ready(mut poller, fd.borrow().raw_fd(), std.sys.Interest.of(.Writable), deadline_ns)?
+                                .Ok(())
+                            } catch {
+                                e => .Err(e),
+                            }
+                            if w is .Err(e) {
+                                return (.Plain { fd }, .Err(e))
+                            }
+                        } else {
+                            return (.Plain { fd }, .Err(NatsError.Io { message: "socket send failed" }))
+                        }
+                    },
+                }
+            }
+            (.Plain { fd }, .Ok(()))
+        },
+        .Tls { stream } => {
+            let cur = stream
+            while true {
+                let (next_s, flow) = cur.write(bytes)
+                cur = next_s
+                match flow {
+                    .Moved { .. } => {
+                        let fl = flush_tls_stream(mut cur, mut poller, deadline_ns)
+                        return (.Tls { stream: cur }, fl)
+                    },
+                    .Blocked => {
+                        let raw_fd = cur.borrow_fd().raw_fd()
+                        let w: Result<(), NatsError> = try {
+                            wait_raw_fd_ready(mut poller, raw_fd, std.sys.Interest.of(.Writable), deadline_ns)?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e),
+                        }
+                        if w is .Err(e) {
+                            return (.Tls { stream: cur }, .Err(e))
+                        }
+                    },
+                    .Ended => return (.Tls { stream: cur }, .Err(NatsError.Closed)),
+                    .Failed { error } => return (.Tls { stream: cur }, .Err(NatsError.Tls { message: format_tls_error(error) })),
+                }
+            }
+            (.Tls { stream: cur }, .Err(NatsError.Closed))
+        },
+    }
+}
+
+priv fn transport_recv_some(
+    move t: Transport,
+    mut poller: std.sys.Poller,
+    mut decoder: FrameDecoder,
+    deadline_ns: u64,
+) -> (Transport, Result<(), NatsError>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move t {
+        .Plain { fd } => {
+            while true {
+                let chunk = std.bytes.Bytes.with_capacity(16384u64)
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(std.sys.Net.recv_upto(fd, mut chunk, 16384u64)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match r {
+                    .Ok(0u64) => return (.Plain { fd }, .Err(NatsError.Closed)),
+                    .Ok(_) => {
+                        decoder.push(chunk.view_of())
+                        return (.Plain { fd }, .Ok(()))
+                    },
+                    .Err(io_err) => {
+                        if io_err.kind == .WouldBlock {
+                            let w: Result<(), NatsError> = try {
+                                wait_raw_fd_ready(mut poller, fd.borrow().raw_fd(), std.sys.Interest.of(.Readable), deadline_ns)?
+                                .Ok(())
+                            } catch {
+                                e => .Err(e),
+                            }
+                            if w is .Err(e) {
+                                return (.Plain { fd }, .Err(e))
+                            }
+                        } else {
+                            return (.Plain { fd }, .Err(NatsError.Io { message: "socket recv failed" }))
+                        }
+                    },
+                }
+            }
+            (.Plain { fd }, .Err(NatsError.Closed))
+        },
+        .Tls { stream } => {
+            let cur = stream
+            while true {
+                let plain = std.bytes.Bytes.with_capacity(16384u64)
+                let (next_s, flow) = cur.read(mut plain)
+                cur = next_s
+                match flow {
+                    .Moved { .. } => {
+                        decoder.push(plain.view_of())
+                        return (.Tls { stream: cur }, .Ok(()))
+                    },
+                    .Blocked => {
+                        let interest = if cur.wants_write() {
+                            std.sys.Interest.of(.Readable).with(.Writable)
+                        } else {
+                            std.sys.Interest.of(.Readable)
+                        }
+                        let raw_fd = cur.borrow_fd().raw_fd()
+                        let w: Result<(), NatsError> = try {
+                            wait_raw_fd_ready(mut poller, raw_fd, interest, deadline_ns)?
+                            .Ok(())
+                        } catch {
+                            e => .Err(e),
+                        }
+                        if w is .Err(e) {
+                            return (.Tls { stream: cur }, .Err(e))
+                        }
+                    },
+                    .Ended => return (.Tls { stream: cur }, .Err(NatsError.Closed)),
+                    .Failed { error } => return (.Tls { stream: cur }, .Err(NatsError.Tls { message: format_tls_error(error) })),
+                }
+            }
+            (.Tls { stream: cur }, .Err(NatsError.Closed))
+        },
+    }
+}
+
+priv fn Client.write_all(mut c: Client, bytes: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    if bytes.len == 0u64 {
+        return
+    }
+    let deadline_ns = std.sys.Clock.now() + c.io_timeout_ns
+    let taken = std.mem.replace<Option<Transport>>(mut c.transport, .None)
+    let .Some(t) = move taken else { fail NatsError.Closed }
+    let (next_t, res) = transport_write_all(move t, mut c.poller, bytes, deadline_ns)
+    let prev = std.mem.replace<Option<Transport>>(mut c.transport, .Some(move next_t))
+    close_opt_transport(move prev)
+    match res {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn Client.read_next_frame_until(
+    mut c: Client,
+    deadline_ns: u64,
+) -> ServerFrame needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    while true {
+        if c.decoder.next_frame()? is .Some(frame) {
+            return frame
+        }
+        let taken = std.mem.replace<Option<Transport>>(mut c.transport, .None)
+        let .Some(t) = move taken else { fail NatsError.Closed }
+        let (next_t, res) = transport_recv_some(move t, mut c.poller, mut c.decoder, deadline_ns)
+        let prev = std.mem.replace<Option<Transport>>(mut c.transport, .Some(move next_t))
+        close_opt_transport(move prev)
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+    fail NatsError.Closed
+}
+
+priv fn Client.wait_for_pong(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let deadline_ns = std.sys.Clock.now() + c.io_timeout_ns
+    while true {
+        let frame = c.read_next_frame_until(deadline_ns)?
+        match frame {
+            .Pong => return,
+            .Ping => {
+                let pong = encode_pong()
+                c.write_all(pong.view_of())?
+            },
+            .Ok => {},
+            .Info(info) => {
+                c.info = info
+            },
+            .Msg(m) => {
+                c.queued.push(move m)
+            },
+            .Err(msg) => fail NatsError.Server { message: msg },
+        }
+    }
+}
+
+pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let ping = encode_ping()
+    c.write_all(ping.view_of())?
+    c.wait_for_pong()?
+}
+
+pub fn Client.new_inbox(mut c: Client) -> str {
+    let n = c.next_inbox
+    c.next_inbox = n + 1u64
+    "${c.inbox_prefix}.${n}"
+}
+
+pub fn Client.publish(mut c: Client, subject: str, payload: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    c.publish_with(subject, .None, Vec.new<Header>(), payload)?
+}
+
+pub fn Client.publish_with(
+    mut c: Client,
+    subject: str,
+    reply_to: Option<str>,
+    headers: Vec<Header>,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let frame = encode_pub(subject, reply_to, headers, payload)?
+    c.write_all(frame.view_of())?
+}
+
+pub fn Client.subscribe(
+    mut c: Client,
+    subject: str,
+    queue: Option<str> = .None,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let sid_num = c.next_sid
+    c.next_sid = sid_num + 1u64
+    let sid = "${sid_num}"
+    let frame = encode_sub(subject, queue, sid)?
+    c.write_all(frame.view_of())?
+    sid
+}
+
+pub fn Client.unsubscribe(
+    mut c: Client,
+    sid: str,
+    max_msgs: Option<u64> = .None,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let frame = encode_unsub(sid, max_msgs)?
+    c.write_all(frame.view_of())?
+    if max_msgs is .None {
+        discard_queued_for_sid(mut c.queued, sid)
+    }
+}
+
+pub fn Client.next_msg(mut c: Client) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    if !c.queued.is_empty() {
+        return pop_front_msg(mut c.queued)
+    }
+    let deadline_ns = std.sys.Clock.now() + c.io_timeout_ns
+    while true {
+        let frame = c.read_next_frame_until(deadline_ns)?
+        match frame {
+            .Msg(m) => return m,
+            .Ping => {
+                let pong = encode_pong()
+                c.write_all(pong.view_of())?
+            },
+            .Pong => {},
+            .Ok => {},
+            .Info(info) => {
+                c.info = info
+            },
+            .Err(msg) => fail NatsError.Server { message: msg },
+        }
+    }
+    fail NatsError.Closed
+}
+
+pub fn Client.next_msg_for_sid(mut c: Client, sid: str) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    c.next_msg_for_sid_timeout(sid, c.io_timeout_ns)?
+}
+
+pub fn Client.next_msg_for_sid_timeout(
+    mut c: Client,
+    sid: str,
+    timeout_ns: u64,
+) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let idx: u64 = 0u64
+    while idx < c.queued.len() {
+        if c.queued[idx].sid == sid {
+            return remove_msg_at(mut c.queued, idx)
+        }
+        idx = idx + 1u64
+    }
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    while true {
+        let frame = c.read_next_frame_until(deadline_ns)?
+        match frame {
+            .Msg(m) => {
+                if m.sid == sid {
+                    return m
+                }
+                c.queued.push(move m)
+            },
+            .Ping => {
+                let pong = encode_pong()
+                c.write_all(pong.view_of())?
+            },
+            .Pong => {},
+            .Ok => {},
+            .Info(info) => {
+                c.info = info
+            },
+            .Err(msg) => fail NatsError.Server { message: msg },
+        }
+    }
+    fail NatsError.Closed
+}
+
+pub fn Client.request(
+    mut c: Client,
+    subject: str,
+    headers: Vec<Header>,
+    payload: [u8],
+) -> Message needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let inbox = c.new_inbox()
+    let sid = c.subscribe(inbox, .None)?
+    c.unsubscribe(sid, .Some(1u64))?
+    c.publish_with(subject, .Some(inbox), headers, payload)?
+    let msg = c.next_msg_for_sid(sid)?
+    if msg.status == .Some(503u64) {
+        fail NatsError.NoResponders
+    }
+    msg
+}
+
+priv fn discard_queued_for_sid(mut xs: Vec<Message>, sid: str) {
+    if xs.is_empty() {
+        return
+    }
+    let out = Vec.with_capacity<Message>(xs.len())
+    for m in move std.mem.take(mut xs) {
+        if m.sid != sid {
+            out.push(move m)
+        }
+    }
+    xs = out
+}
+
+priv fn pop_front_msg(mut xs: Vec<Message>) -> Message {
+    remove_msg_at(mut xs, 0u64)
+}
+
+priv fn remove_msg_at(mut xs: Vec<Message>, idx: u64) -> Message {
+    let out = Vec.with_capacity<Message>(xs.len() - 1u64)
+    let found: Option<Message> = .None
+    let i: u64 = 0u64
+    for m in move std.mem.take(mut xs) {
+        if i == idx {
+            found = .Some(move m)
+        } else {
+            out.push(move m)
+        }
+        i = i + 1u64
+    }
+    xs = out
+    let .Some(target) = found else {
+        // Unreachable: callers verify idx < xs.len()
+        return Message {
+            subject: "",
+            sid: "",
+            reply_to: .None,
+            status: .None,
+            status_desc: .None,
+            headers: Vec.new<Header>(),
+            payload: Vec.new<u8>(),
+        }
+    }
+    target
+}
+
+test "parse_url handles defaults auth and ipv6" {
+    let e1 = parse_url("nats://127.0.0.1:4222")?
+    assert e1.host == "127.0.0.1"
+    assert e1.port == 4222u16
+    assert e1.user is .None
+
+    let e2 = parse_url("nats://alice:secret@nats.internal:4223")?
+    assert e2.host == "nats.internal"
+    assert e2.port == 4223u16
+    assert e2.user == .Some("alice")
+    assert e2.pass == .Some("secret")
+
+    let e3 = parse_url("tok123@[::1]:4333")?
+    assert e3.host == "::1"
+    assert e3.port == 4333u16
+    assert e3.auth_token == .Some("tok123")
+}
+
+test "parse_url redacts credentials in errors and accepts tls schemes" {
+    assert redact_url("nats://alice:supersecret@nats.internal:4222") == "nats://<redacted>@nats.internal:4222"
+    assert redact_url("tls://alice:supersecret@nats.internal:4222") == "tls://<redacted>@nats.internal:4222"
+    assert redact_url("tok123@127.0.0.1:4222") == "<redacted>@127.0.0.1:4222"
+    assert redact_url("nats://127.0.0.1:4222") == "nats://127.0.0.1:4222"
+
+    let e_tls = parse_url("tls://alice:secret@nats.internal:4222")?
+    assert e_tls.tls
+    assert e_tls.host == "nats.internal"
+    assert e_tls.port == 4222u16
+    assert e_tls.user == .Some("alice")
+    assert e_tls.pass == .Some("secret")
+
+    let e_nats_tls = parse_url("nats+tls://nats.example.test")?
+    assert e_nats_tls.tls
+    assert e_nats_tls.host == "nats.example.test"
+    assert e_nats_tls.port == 4222u16
+
+    let e_plain = parse_url("nats://127.0.0.1:4222")?
+    assert !e_plain.tls
+
+    let bad_scheme = try { let _ = parse_url("wss://alice:secret@nats.internal:4222")?; "" } catch {
+        NatsError.InvalidUrl { message } => message,
+        _ => ?,
+    }
+    assert bad_scheme.contains("unsupported scheme")
+    assert !bad_scheme.contains("secret")
+
+    let port_err = try { let _ = parse_url("nats://alice:secret@nats.internal:99999")?; "" } catch {
+        NatsError.InvalidUrl { message } => message,
+        _ => ?,
+    }
+    assert !port_err.contains("secret")
+    assert port_err.contains("<redacted>@")
+}
+
+test "parse_auth supports user/password, token, and bare secret" {
+    let a1 = parse_auth("# comment\nuser=copperfield\npassword=s3cr3t=val\n")?
+    assert a1.user == .Some("copperfield")
+    assert a1.pass == .Some("s3cr3t=val")
+    assert a1.auth_token is .None
+
+    let a2 = parse_auth("token=tok-xyz\n")?
+    assert a2.auth_token == .Some("tok-xyz")
+    assert a2.user is .None
+
+    let a3 = parse_auth("# bare token\nmy-secret-token\n")?
+    assert a3.auth_token == .Some("my-secret-token")
+
+    let mixed = try { let _ = parse_auth("user=a\ntoken=b\n")?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !mixed
+
+    let empty = try { let _ = parse_auth("# only comment\n  \n")?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !empty
+}

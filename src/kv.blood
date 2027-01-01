@@ -1,0 +1,652 @@
+namespace nats
+
+// NATS JetStream Key-Value Store (ADR-8) client operations.
+// A KV bucket `<bucket>` is backed by JetStream stream `KV_<bucket>` with subjects
+// `$KV.<bucket>.>`, `allow_direct: true`, `allow_rollup_hdrs: true`, and `deny_delete: true`.
+
+@derive(Copy, Eq, Show)
+pub enum KvOperation {
+    Put,
+    Delete,
+    Purge,
+}
+
+@derive(Eq)
+pub struct KvEntry {
+    pub bucket: str,
+    pub key: str,
+    pub value: Vec<u8>,
+    pub revision: u64,
+    pub created: str,
+    pub operation: KvOperation,
+}
+
+pub fn KvEntry.value_text(e: KvEntry) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(e.value.view_of())?
+}
+
+pub fn KvEntry.is_deleted(e: KvEntry) -> bool {
+    e.operation != .Put
+}
+
+@derive(Eq, Show)
+pub struct KvBucketConfig {
+    pub bucket: str,
+    pub description: Option<str> = .None,
+    pub history: u64 = 1u64,
+    pub ttl_ns: u64 = 0u64,
+    pub max_bytes: i64 = -1i64,
+    pub max_value_size: i64 = -1i64,
+    pub storage: str = "file",
+    pub replicas: u64 = 1u64,
+}
+
+pub fn validate_kv_bucket(bucket: str) fails { NatsError } {
+    if bucket.is_empty() {
+        fail NatsError.Protocol { message: "KV bucket name must not be empty" }
+    }
+    let i: u64 = 0u64
+    while i < bucket.len() {
+        let b = bucket.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            fail NatsError.Protocol { message: "invalid KV bucket name '${bucket}'" }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn validate_kv_key(key: str) fails { NatsError } {
+    if key.is_empty() {
+        fail NatsError.Protocol { message: "KV key must not be empty" }
+    }
+    if key.byte(0u64) == 46u8 || key.byte(key.len() - 1u64) == 46u8 {
+        fail NatsError.Protocol { message: "KV key '${key}' must not start or end with '.'" }
+    }
+    let prev_dot = false
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b = key.byte(i)
+        let is_dot = b == 46u8
+        if is_dot && prev_dot {
+            fail NatsError.Protocol { message: "KV key '${key}' must not contain empty segments ('..')" }
+        }
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+            || b == 47u8
+            || b == 61u8
+            || is_dot
+        if !ok {
+            fail NatsError.Protocol { message: "invalid KV key '${key}'" }
+        }
+        prev_dot = is_dot
+        i = i + 1u64
+    }
+}
+
+pub fn kv_stream_name(bucket: str) -> str fails { NatsError } {
+    validate_kv_bucket(bucket)?
+    "KV_${bucket}"
+}
+
+pub fn kv_key_subject(bucket: str, key: str) -> str fails { NatsError } {
+    validate_kv_bucket(bucket)?
+    validate_kv_key(key)?
+    "$$KV.${bucket}.${key}"
+}
+
+priv fn kv_opt_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn kv_opt_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn kv_check_js_error(root: std.json.DocNode) fails { NatsError } {
+    if root.get("error") is .Some(err_node) {
+        if err_node.is_object() {
+            let code = kv_opt_u64(err_node, "code") ?? 500u64
+            let err_code = kv_opt_u64(err_node, "err_code") ?? 0u64
+            let description = kv_opt_str(err_node, "description") ?? "unknown JetStream error"
+            if code == 404u64 || err_code == 10037u64 || err_code == 10057u64 || err_code == 10059u64 {
+                fail NatsError.NotFound
+            }
+            fail NatsError.JetStream { code, err_code, description }
+        }
+    }
+}
+
+priv fn kv_parse_operation(stored: StoredMessage) -> KvOperation fails { NatsError } {
+    match stored.header("KV-Operation") {
+        .None => .Put,
+        .Some(op) => {
+            if std.text.eq_ignore_ascii_case(op, "DEL") {
+                .Delete
+            } else if std.text.eq_ignore_ascii_case(op, "PURGE") {
+                .Purge
+            } else {
+                fail NatsError.Protocol { message: "unknown KV-Operation header '${op}'" }
+            }
+        },
+    }
+}
+
+priv fn kv_entry_from_stored(bucket: str, key: str, move stored: StoredMessage) -> KvEntry fails { NatsError } {
+    let op = kv_parse_operation(stored)?
+    KvEntry {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        value: stored.payload,
+        revision: stored.seq,
+        created: stored.timestamp,
+        operation: op,
+    }
+}
+
+pub fn Client.kv_create_bucket(
+    mut c: Client,
+    cfg: KvBucketConfig,
+) -> StreamState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(cfg.bucket)?
+    if cfg.history == 0u64 || cfg.history > 64u64 {
+        fail NatsError.Protocol { message: "KV bucket history must be between 1 and 64" }
+    }
+    if cfg.replicas == 0u64 {
+        fail NatsError.Protocol { message: "KV bucket replicas must be at least 1" }
+    }
+    if cfg.storage != "file" && cfg.storage != "memory" {
+        fail NatsError.Protocol { message: "KV bucket storage must be 'file' or 'memory'" }
+    }
+
+    let default_dup_ns: u64 = 120000000000u64
+    let dup_window_ns = if cfg.ttl_ns > 0u64 && cfg.ttl_ns < default_dup_ns {
+        cfg.ttl_ns
+    } else {
+        default_dup_ns
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", stream_name)
+    if cfg.description is .Some(desc) {
+        w.field_str("description", desc)
+    }
+    w.key("subjects")
+    w.begin_array()
+    w.str("$$KV.${cfg.bucket}.>")
+    w.end_array()
+    w.field_str("storage", cfg.storage)
+    w.field_str("retention", "limits")
+    w.field_str("discard", "new")
+    w.field_bool("allow_direct", true)
+    w.field_bool("allow_rollup_hdrs", true)
+    w.field_bool("deny_delete", true)
+    w.field_bool("deny_purge", false)
+    w.field_u64("max_msgs_per_subject", cfg.history)
+    w.field_u64("max_age", cfg.ttl_ns)
+    w.field_i64("max_bytes", cfg.max_bytes)
+    w.field_i64("max_msg_size", cfg.max_value_size)
+    w.field_i64("max_msgs", -1i64)
+    w.field_u64("duplicate_window", dup_window_ns)
+    w.field_u64("num_replicas", cfg.replicas)
+    w.end_object()
+    let body = w.finish_bytes()
+
+    let subj = "$$JS.API.STREAM.CREATE.${stream_name}"
+    let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid KV bucket create response JSON" },
+    }
+    let root = doc.root()
+    kv_check_js_error(root)?
+    let .Some(state) = root.get("state") else {
+        fail NatsError.Json { message: "KV bucket create response missing state" }
+    }
+    StreamState {
+        messages: kv_opt_u64(state, "messages") ?? 0u64,
+        bytes: kv_opt_u64(state, "bytes") ?? 0u64,
+        first_seq: kv_opt_u64(state, "first_seq") ?? 0u64,
+        last_seq: kv_opt_u64(state, "last_seq") ?? 0u64,
+        consumer_count: kv_opt_u64(state, "consumer_count") ?? 0u64,
+    }
+}
+
+pub fn Client.kv_delete_bucket(
+    mut c: Client,
+    bucket: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let subj = "$$JS.API.STREAM.DELETE.${stream_name}"
+    let reply = c.request(subj, Vec.new<Header>(), Vec.new<u8>().view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid KV bucket delete response JSON" },
+    }
+    kv_check_js_error(doc.root())?
+}
+
+pub fn Client.kv_bucket_state(
+    mut c: Client,
+    bucket: str,
+) -> StreamState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    c.js_stream_state(stream_name)?
+}
+
+// Returns the latest entry for `key`, including Delete/Purge tombstones.
+pub fn Client.kv_get_entry(
+    mut c: Client,
+    bucket: str,
+    key: str,
+) -> KvEntry needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let subj = kv_key_subject(bucket, key)?
+    let stored = c.js_direct_get_last(stream_name, subj)?
+    kv_entry_from_stored(bucket, key, move stored)?
+}
+
+// Returns the latest live Put entry for `key`, or fails with NatsError.NotFound if absent
+// or if the latest operation is Delete or Purge.
+pub fn Client.kv_get(
+    mut c: Client,
+    bucket: str,
+    key: str,
+) -> KvEntry needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let entry = c.kv_get_entry(bucket, key)?
+    if entry.operation != .Put {
+        fail NatsError.NotFound
+    }
+    entry
+}
+
+// Returns the exact revision for `key`, verifying that the revision belongs to `key`.
+pub fn Client.kv_get_revision(
+    mut c: Client,
+    bucket: str,
+    key: str,
+    revision: u64,
+) -> KvEntry needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let subj = kv_key_subject(bucket, key)?
+    let stored = c.js_direct_get_seq(stream_name, revision)?
+    if stored.subject != subj {
+        fail NatsError.NotFound
+    }
+    kv_entry_from_stored(bucket, key, move stored)?
+}
+
+// Unconditionally writes `value` to `key` and returns the new revision.
+pub fn Client.kv_put(
+    mut c: Client,
+    bucket: str,
+    key: str,
+    value: [u8],
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let subj = kv_key_subject(bucket, key)?
+    let ack = c.js_publish(
+        subj,
+        value,
+        JsPublishOptions { expected_stream: .Some(stream_name) },
+    )?
+    ack.seq
+}
+
+// Optimistic compare-and-swap update: succeeds only if the last revision for `key` matches
+// `expected_revision` (use `0` to require that the key has never existed).
+pub fn Client.kv_update(
+    mut c: Client,
+    bucket: str,
+    key: str,
+    value: [u8],
+    expected_revision: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let subj = kv_key_subject(bucket, key)?
+    let ack = c.js_publish(
+        subj,
+        value,
+        JsPublishOptions {
+            expected_stream: .Some(stream_name),
+            expected_last_subject_seq: .Some(expected_revision),
+        },
+    )?
+    ack.seq
+}
+
+// Creates `key` only if it does not currently exist (either never written or last deleted/purged).
+pub fn Client.kv_create(
+    mut c: Client,
+    bucket: str,
+    key: str,
+    value: [u8],
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let first: Result<u64, NatsError> = try {
+        .Ok(c.kv_update(bucket, key, value, 0u64)?)
+    } catch {
+        e => .Err(e),
+    }
+    match first {
+        .Ok(rev) => rev,
+        .Err(NatsError.JetStream { code, err_code, description }) => {
+            if err_code == 10071u64 {
+                let latest = c.kv_get_entry(bucket, key)?
+                if latest.is_deleted() {
+                    return c.kv_update(bucket, key, value, latest.revision)?
+                }
+            }
+            fail NatsError.JetStream { code, err_code, description }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+// Writes a Delete tombstone (`KV-Operation: DEL`) for `key`, preserving prior history.
+pub fn Client.kv_delete(
+    mut c: Client,
+    bucket: str,
+    key: str,
+    expected_revision: Option<u64> = .None,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let subj = kv_key_subject(bucket, key)?
+    let hdrs = Vec.new<Header>()
+    hdrs.push(Header { name: "KV-Operation", value: "DEL" })
+    let ack = c.js_publish(
+        subj,
+        Vec.new<u8>().view_of(),
+        JsPublishOptions {
+            expected_stream: .Some(stream_name),
+            expected_last_subject_seq: expected_revision,
+            headers: hdrs,
+        },
+    )?
+    ack.seq
+}
+
+// Writes a Purge tombstone (`KV-Operation: PURGE`, `Nats-Rollup: sub`), clearing prior history for `key`.
+pub fn Client.kv_purge(
+    mut c: Client,
+    bucket: str,
+    key: str,
+    expected_revision: Option<u64> = .None,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let subj = kv_key_subject(bucket, key)?
+    let hdrs = Vec.new<Header>()
+    hdrs.push(Header { name: "KV-Operation", value: "PURGE" })
+    hdrs.push(Header { name: "Nats-Rollup", value: "sub" })
+    let ack = c.js_publish(
+        subj,
+        Vec.new<u8>().view_of(),
+        JsPublishOptions {
+            expected_stream: .Some(stream_name),
+            expected_last_subject_seq: expected_revision,
+            headers: hdrs,
+        },
+    )?
+    ack.seq
+}
+
+// Lists currently live (non-deleted) keys in `bucket` using STREAM.INFO + direct get.
+pub fn Client.kv_keys(
+    mut c: Client,
+    bucket: str,
+) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
+    let stream_name = kv_stream_name(bucket)?
+    let prefix = "$$KV.${bucket}."
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("subjects_filter", "${prefix}>")
+    w.end_object()
+    let body = w.finish_bytes()
+
+    let subj = "$$JS.API.STREAM.INFO.${stream_name}"
+    let reply = c.request(subj, Vec.new<Header>(), body.view_of())?
+    let doc = try { std.json.Doc.parse_bytes(reply.payload.view_of())? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid KV stream info JSON" },
+    }
+    let root = doc.root()
+    kv_check_js_error(root)?
+
+    let keys = Vec.new<str>()
+    let .Some(state) = root.get("state") else {
+        return keys
+    }
+    let .Some(subjs) = state.get("subjects") else {
+        return keys
+    }
+    let fields = subjs.fields()
+    while true {
+        let .Some(f) = fields.next(subjs) else { break }
+        let s = f.key_str()
+        if s.starts_with(prefix) && s.len() > prefix.len() {
+            let k_view: view str = s[prefix.len()..s.len()]
+            let key = k_view.to_owned()
+            let live = try {
+                let entry = c.kv_get_entry(bucket, key)?
+                !entry.is_deleted()
+            } catch {
+                NatsError.NotFound => false,
+                e => fail e,
+            }
+            if live {
+                keys.push(key)
+            }
+        }
+    }
+    keys
+}
+
+test "kv bucket and key validation" {
+    assert kv_stream_name("APP_META")? == "KV_APP_META"
+    assert kv_key_subject("config", "app.v1/key_a-1=x")? == "$$KV.config.app.v1/key_a-1=x"
+
+    let bad_bucket = try { validate_kv_bucket("bad.name")?; false } catch { NatsError.Protocol { .. } => true, _ => ? }
+    assert bad_bucket
+    let empty_bucket = try { validate_kv_bucket("")?; false } catch { NatsError.Protocol { .. } => true, _ => ? }
+    assert empty_bucket
+
+    let bad_lead = try { validate_kv_key(".foo")?; false } catch { NatsError.Protocol { .. } => true, _ => ? }
+    assert bad_lead
+    let bad_trail = try { validate_kv_key("foo.")?; false } catch { NatsError.Protocol { .. } => true, _ => ? }
+    assert bad_trail
+    let bad_double = try { validate_kv_key("foo..bar")?; false } catch { NatsError.Protocol { .. } => true, _ => ? }
+    assert bad_double
+    let bad_wild = try { validate_kv_key("foo.*")?; false } catch { NatsError.Protocol { .. } => true, _ => ? }
+    assert bad_wild
+    let bad_space = try { validate_kv_key("foo bar")?; false } catch { NatsError.Protocol { .. } => true, _ => ? }
+    assert bad_space
+}
+
+test "kv_entry_from_stored distinguishes put, delete, and purge" {
+    let put_msg = StoredMessage {
+        stream: "KV_test",
+        seq: 1u64,
+        subject: "$$KV.test.k1",
+        timestamp: "2027-01-01T00:00:00Z",
+        headers: Vec.new<Header>(),
+        payload: std.bytes.of_str("hello"),
+    }
+    let e1 = kv_entry_from_stored("test", "k1", move put_msg)?
+    assert e1.operation == .Put
+    assert !e1.is_deleted()
+    assert e1.value_text()? == "hello"
+    assert e1.revision == 1u64
+
+    let del_hdrs = Vec.new<Header>()
+    del_hdrs.push(Header { name: "KV-Operation", value: "DEL" })
+    let del_msg = StoredMessage {
+        stream: "KV_test",
+        seq: 2u64,
+        subject: "$$KV.test.k1",
+        timestamp: "2027-01-01T00:00:01Z",
+        headers: del_hdrs,
+        payload: Vec.new<u8>(),
+    }
+    let e2 = kv_entry_from_stored("test", "k1", move del_msg)?
+    assert e2.operation == .Delete
+    assert e2.is_deleted()
+
+    let purge_hdrs = Vec.new<Header>()
+    purge_hdrs.push(Header { name: "KV-Operation", value: "PURGE" })
+    let purge_msg = StoredMessage {
+        stream: "KV_test",
+        seq: 3u64,
+        subject: "$$KV.test.k1",
+        timestamp: "2027-01-01T00:00:02Z",
+        headers: purge_hdrs,
+        payload: Vec.new<u8>(),
+    }
+    let e3 = kv_entry_from_stored("test", "k1", move purge_msg)?
+    assert e3.operation == .Purge
+    assert e3.is_deleted()
+}
+
+priv fn kv_live_test_enabled() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("NATS_LIVE_TEST") is .Some(v) {
+        if v == "1" || v == "true" {
+            return true
+        }
+    }
+    false
+}
+
+test "live nats KV bucket CRUD, CAS, create-over-delete, purge, and keys" {
+    provide { std.sys.Host, tls.Unaudited } {
+        if !kv_live_test_enabled() {
+            return
+        }
+        let url = std.sys.Env.var("NATS_URL") ?? "nats://127.0.0.1:4222"
+        let c = Client.connect(url, .Some("nats-kv-live-test"))?
+        defer c.close()
+
+        let rnd = std.sys.Random.bytes(4u64)?
+        let bucket = "nats_kv_test_${std.enc.hex_str(rnd.view_of())}"
+        let _ = c.kv_create_bucket(KvBucketConfig {
+            bucket: bucket.clone(),
+            description: .Some("live test bucket"),
+            history: 5u64,
+            storage: "memory",
+        })?
+
+        let res: Result<(), NatsError> = try {
+            // Create succeeds on absent key, rejects duplicate create.
+            let rev1 = c.kv_create(bucket, "alpha", std.bytes.of_str("v1").view_of())?
+            assert rev1 == 1u64
+            let dup_rejected = try {
+                let _ = c.kv_create(bucket, "alpha", std.bytes.of_str("v1-dup").view_of())?
+                false
+            } catch {
+                NatsError.JetStream { err_code: 10071u64, .. } => true,
+                e => fail e,
+            }
+            assert dup_rejected
+
+            // Get + CAS update + stale CAS rejection.
+            let g1 = c.kv_get(bucket, "alpha")?
+            assert g1.revision == rev1
+            assert g1.value_text()? == "v1"
+
+            let rev2 = c.kv_update(bucket, "alpha", std.bytes.of_str("v2").view_of(), rev1)?
+            assert rev2 == 2u64
+            let stale_cas = try {
+                let _ = c.kv_update(bucket, "alpha", std.bytes.of_str("v3").view_of(), rev1)?
+                false
+            } catch {
+                NatsError.JetStream { err_code: 10071u64, .. } => true,
+                e => fail e,
+            }
+            assert stale_cas
+
+            // Historical revision lookup works when history > 1, and cross-key rev returns NotFound.
+            let old = c.kv_get_revision(bucket, "alpha", rev1)?
+            assert old.value_text()? == "v1"
+            let rev_b = c.kv_put(bucket, "beta", std.bytes.of_str("b1").view_of())?
+            let wrong_key = try {
+                let _ = c.kv_get_revision(bucket, "alpha", rev_b)?
+                false
+            } catch {
+                NatsError.NotFound => true,
+                e => fail e,
+            }
+            assert wrong_key
+
+            // Delete hides key from kv_get and kv_keys, preserves tombstone in kv_get_entry,
+            // and allows kv_create to re-create it.
+            let del_rev = c.kv_delete(bucket, "alpha", .Some(rev2))?
+            let missing_after_del = try {
+                let _ = c.kv_get(bucket, "alpha")?
+                false
+            } catch {
+                NatsError.NotFound => true,
+                e => fail e,
+            }
+            assert missing_after_del
+            let tomb = c.kv_get_entry(bucket, "alpha")?
+            assert tomb.operation == .Delete
+            assert tomb.revision == del_rev
+
+            let keys_after_del = c.kv_keys(bucket)?
+            assert keys_after_del.len() == 1u64
+            assert keys_after_del[0u64] == "beta"
+
+            let recreated_rev = c.kv_create(bucket, "alpha", std.bytes.of_str("reborn").view_of())?
+            assert recreated_rev > del_rev
+            let g_reborn = c.kv_get(bucket, "alpha")?
+            assert g_reborn.value_text()? == "reborn"
+
+            // Purge clears history and leaves a Purge tombstone.
+            let purge_rev = c.kv_purge(bucket, "alpha", .Some(recreated_rev))?
+            let p_entry = c.kv_get_entry(bucket, "alpha")?
+            assert p_entry.operation == .Purge
+            assert p_entry.revision == purge_rev
+            let purged_old = try {
+                let _ = c.kv_get_revision(bucket, "alpha", rev1)?
+                false
+            } catch {
+                NatsError.NotFound => true,
+                e => fail e,
+            }
+            assert purged_old
+
+            let st = c.kv_bucket_state(bucket)?
+            assert st.messages >= 2u64
+            .Ok(())
+        } catch {
+            std.Malformed { .. } => .Err(NatsError.Protocol { message: "non-UTF8 KV value in test" }),
+            e => .Err(e),
+        }
+
+        let _ = try { c.kv_delete_bucket(bucket)?; true } catch {
+            NatsError.NotFound
+            | NatsError.Closed
+            | NatsError.Io { .. }
+            | NatsError.Tls { .. }
+            | NatsError.Timeout
+            | NatsError.Protocol { .. }
+            | NatsError.Server { .. }
+            | NatsError.InvalidUrl { .. }
+            | NatsError.NoResponders
+            | NatsError.JetStream { .. }
+            | NatsError.Json { .. } => false,
+        }
+        match res {
+            .Ok(()) => {},
+            .Err(e) => fail e,
+        }
+    }
+}

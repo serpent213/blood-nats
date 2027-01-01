@@ -1,0 +1,422 @@
+namespace nats
+
+priv struct TestPki {
+    pub ca_pem: Vec<u8>,
+    pub leaf_der: Vec<u8>,
+    pub ca_der: Vec<u8>,
+    pub leaf_key: [u8; 32],
+}
+
+priv fn make_test_pki(host: str, now: std.time.Timestamp) -> TestPki fails { tls.CertWriteError } {
+    let ca_key: [u8; 32] = [0x11u8; 32]
+    let leaf_key: [u8; 32] = [0x22u8; 32]
+    let ca_serial: [u8; 16] = [0x01u8; 16]
+    let leaf_serial: [u8; 16] = [0x02u8; 16]
+    let one_day_ns: i64 = 86400i64 * 1000000000i64
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now.ns - one_day_ns },
+        not_after: std.time.Timestamp { ns: now.ns + one_day_ns },
+    }
+    let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Blood NATS Test CA",
+        key: ca_key,
+        serial: ca_serial,
+        validity,
+    })?
+    let leaf_der = tls.cert_leaf_p256(
+        host,
+        validity,
+        ca_der.view_of(),
+        ca_key,
+        leaf_key,
+        leaf_serial,
+    )?
+    let ca_pem = tls.cert_pem(ca_der.view_of())
+    TestPki { ca_pem, leaf_der, ca_der, leaf_key }
+}
+
+priv fn run_mock_nats_server(
+    port_ch: std.sync.Channel<u16>,
+    advertise_tls: bool,
+    leaf_der: Vec<u8>,
+    ca_der: Vec<u8>,
+    leaf_key: [u8; 32],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let bind_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(bind_addr) = bind_opt else {
+        let _ = port_ch.try_send(0u16)
+        return
+    }
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(listener) = move listener_opt else {
+        let _ = port_ch.try_send(0u16)
+        return
+    }
+    let port: u16 = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => 0u16,
+    }
+    let _ = port_ch.try_send(port)
+    if port == 0u16 {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+
+    let deadline_ns = std.sys.Clock.now() + 5000000000u64
+    let accepted_opt: Option<std.os.Fd> = try {
+        let conn_fd = std.sys.Net.accept(listener)?
+        .Some(move conn_fd)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    std.sys.Net.close_quiet(move listener)
+    let .Some(fd) = move accepted_opt else { return }
+
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let banner = if advertise_tls {
+        "INFO {\"server_id\":\"MOCK\",\"server_name\":\"mock-tls\",\"version\":\"2.15.3\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"jetstream\":true,\"client_id\":1,\"tls_required\":true,\"tls_available\":true}\r\n"
+    } else {
+        "INFO {\"server_id\":\"MOCK\",\"server_name\":\"mock-plain\",\"version\":\"2.15.3\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"jetstream\":true,\"client_id\":1,\"tls_required\":false,\"tls_available\":false}\r\n"
+    }
+
+    let sent_ok = try {
+        let _ = std.sys.Net.send(fd, std.bytes.of_str(banner).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !sent_ok || !advertise_tls {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+
+    let sk_res: Result<tls.ServerKey, tls.ServerConfigError> = try {
+        .Ok(tls.ServerKey.p256(leaf_key)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(sk) = move sk_res else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let chain = Vec.new<Vec<u8>>()
+    chain.push(leaf_der.clone())
+    chain.push(ca_der.clone())
+    let ids = Vec.new<tls.ServerIdentity>()
+    ids.push(tls.ServerIdentity { chain, key: sk })
+    let srv_res: Result<tls.Server, tls.Error> = try {
+        let s = tls.Tls.open_server(tls.ServerConfig { identities: ids, fallback: .Some(0u64) })?
+        .Ok(move s)
+    } catch {
+        _ => .Err(tls.Error.Disabled),
+    }
+    let .Ok(srv) = move srv_res else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+
+    let seed_opt: Option<Vec<u8>> = try { .Some(std.sys.Random.bytes(32u64)?) } catch {
+        std.os.Errno { .. } => .None,
+    }
+    let .Some(seed_bytes) = seed_opt else {
+        tls.Tls.close_server(move srv)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let seed = tls.array32(seed_bytes.view_of())
+
+    let poller_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poller) = move poller_opt else {
+        tls.Tls.close_server(move srv)
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let _ = try {
+        std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    let hs_res: Result<tls.io.Handshake, tls.Error> = try {
+        .Ok(tls.io.Handshake.server_manual(srv, move fd, seed)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(hs) = move hs_res else {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        tls.Tls.close_server(move srv)
+        return
+    }
+
+    let stream_opt: Option<tls.io.Stream> = loop (cur: tls.io.Handshake = hs) {
+        let adv: Result<tls.io.Drive, tls.Error> = try { .Ok(cur.advance()?) } catch { e => .Err(e) }
+        match move adv {
+            .Ok(.Open { stream }) => break .Some(move stream),
+            .Ok(.Waiting { hs: next_hs }) => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns {
+                    next_hs.close()
+                    break .None
+                }
+                let interest = if next_hs.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let _ = try {
+                    std.sys.Poll.modify(mut poller, next_hs.borrow_fd().raw_fd(), std.sys.Token { raw: 1u64 }, interest)?
+                    let evs = Vec.with_capacity<std.sys.PollEvent>(4u64)
+                    let _ = std.sys.Poll.wait(mut poller, mut evs, .Some(deadline_ns - now))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                continue(next_hs)
+            },
+            .Err(_) => break .None,
+        }
+    }
+
+    let .Some(stream) = move stream_opt else {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        tls.Tls.close_server(move srv)
+        return
+    }
+
+    // Serve CONNECT + PING/PONG + echo PUB -> MSG until client closes.
+    let rx = std.bytes.Bytes.new()
+    let cur_stream = stream
+    while std.sys.Clock.now() < deadline_ns {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let (ns, flow) = cur_stream.read(mut chunk)
+        cur_stream = ns
+        match flow {
+            .Moved { .. } => {
+                rx.push_bytes(chunk.view_of())
+                let text_opt: Option<str> = try { .Some(rx.to_str()?) } catch {
+                    std.Malformed { .. } => .None,
+                }
+                let .Some(text) = text_opt else { break }
+                if text.contains("PING\r\n") && text.contains("\"tls_required\":true") {
+                    let reply = if text.contains("PUB echo.tls 5\r\nhello\r\n") {
+                        "PONG\r\nMSG echo.tls 1 5\r\nhello\r\n"
+                    } else {
+                        "PONG\r\n"
+                    }
+                    let (ws, wf) = cur_stream.write(std.bytes.of_str(reply).view_of())
+                    cur_stream = ws
+                    let _ = wf
+                    let _ = cur_stream.flush()
+                    rx.clear()
+                } else if text.contains("PING\r\n") {
+                    let reply = if text.contains("PUB echo.tls 5\r\nhello\r\n") {
+                        "PONG\r\nMSG echo.tls 1 5\r\nhello\r\n"
+                    } else {
+                        "PONG\r\n"
+                    }
+                    let (ws, wf) = cur_stream.write(std.bytes.of_str(reply).view_of())
+                    cur_stream = ws
+                    let _ = wf
+                    let _ = cur_stream.flush()
+                    rx.clear()
+                }
+            },
+            .Blocked => {
+                let now = std.sys.Clock.now()
+                if now >= deadline_ns { break }
+                let interest = if cur_stream.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let _ = try {
+                    std.sys.Poll.modify(mut poller, cur_stream.borrow_fd().raw_fd(), std.sys.Token { raw: 1u64 }, interest)?
+                    let evs = Vec.with_capacity<std.sys.PollEvent>(4u64)
+                    let _ = std.sys.Poll.wait(mut poller, mut evs, .Some(deadline_ns - now))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => break,
+                }
+            },
+            .Ended | .Failed { .. } => break,
+        }
+    }
+
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = cur_stream.shutdown_write().close()
+    tls.Tls.close_server(move srv)
+}
+
+test "nats STARTTLS succeeds with trusted system roots and rejects untrusted or plaintext servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let now = std.sys.Clock.wall()
+        let pki = make_test_pki("127.0.0.1", now)?
+
+        // 1. tls:// with trusted CA via std.sys.TlsRoots.Test succeeds and exchanges encrypted frames.
+        provide { std.sys.TlsRoots.Test } {
+            std.sys.TlsRoots.Test.set_pem(pki.ca_pem.view_of())
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_nats_server(port_ch, true, pki.leaf_der, pki.ca_der, pki.leaf_key)
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let c = Client.connect("tls://127.0.0.1:${port}", .Some("tls-test"))?
+                defer c.close()
+                assert c.is_tls()
+                assert c.info.tls_required
+                let sid = c.subscribe("echo.tls", .None)?
+                assert sid == "1"
+                c.publish("echo.tls", std.bytes.of_str("hello").view_of())?
+                c.ping()?
+                let msg = c.next_msg()?
+                assert msg.subject == "echo.tls"
+                assert msg.payload_text()? == "hello"
+            }
+        }
+
+        // 2. nats:// auto-upgrades when server requires TLS.
+        provide { std.sys.TlsRoots.Test } {
+            std.sys.TlsRoots.Test.set_pem(pki.ca_pem.view_of())
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_nats_server(port_ch, true, pki.leaf_der, pki.ca_der, pki.leaf_key)
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let c = Client.connect("nats://127.0.0.1:${port}", .Some("auto-tls-test"))?
+                defer c.close()
+                assert c.is_tls()
+            }
+        }
+
+        // 3. tls:// with explicit ca_file works even when system trust store is empty.
+        provide { std.sys.TlsRoots.Empty } {
+            let rnd = std.sys.Random.bytes(8u64)?
+            let tmp_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let ca_path = std.path.join(tmp_dir, "blood-nats-test-ca-${std.enc.hex_str(rnd.view_of())}.pem")
+            std.sys.Fs.write(ca_path, pki.ca_pem)?
+            defer {
+                let _ = try { std.sys.Fs.remove(ca_path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_nats_server(port_ch, true, pki.leaf_der, pki.ca_der, pki.leaf_key)
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let c = Client.connect_with_options(
+                    "tls://127.0.0.1:${port}",
+                    .Some("ca-file-test"),
+                    .None,
+                    TlsOptions { ca_file: .Some(ca_path.clone()) },
+                )?
+                defer c.close()
+                assert c.is_tls()
+            }
+        }
+
+        // 4. tls:// rejects untrusted server certificate when CA is absent.
+        provide { std.sys.TlsRoots.Empty } {
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_nats_server(port_ch, true, pki.leaf_der, pki.ca_der, pki.leaf_key)
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let err_msg = try {
+                    let c = Client.connect("tls://127.0.0.1:${port}", .Some("untrusted-test"))?
+                    c.close()
+                    ""
+                } catch {
+                    NatsError.Tls { message } => message,
+                    _ => ?,
+                }
+                assert err_msg.contains("UnknownIssuer")
+            }
+        }
+
+        // 5. tls:// rejects hostname mismatch via server_name override.
+        provide { std.sys.TlsRoots.Test } {
+            std.sys.TlsRoots.Test.set_pem(pki.ca_pem.view_of())
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_nats_server(port_ch, true, pki.leaf_der, pki.ca_der, pki.leaf_key)
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let err_msg = try {
+                    let c = Client.connect_with_options(
+                        "tls://127.0.0.1:${port}",
+                        .Some("sni-mismatch-test"),
+                        .None,
+                        TlsOptions { server_name: .Some("wrong.example.test") },
+                    )?
+                    c.close()
+                    ""
+                } catch {
+                    NatsError.Tls { message } => message,
+                    _ => ?,
+                }
+                assert err_msg.contains("NameMismatch")
+            }
+        }
+
+        // 6. tls:// refuses silent downgrade against a plaintext server.
+        provide { std.sys.TlsRoots.Empty } {
+            let port_ch = std.sync.Channel.new<u16>(1u64)
+            defer std.sync.Channel.release(move port_ch)
+
+            scope {
+                let srv = fork {
+                    run_mock_nats_server(port_ch, false, pki.leaf_der, pki.ca_der, pki.leaf_key)
+                }
+                defer { let _ = std.tasks.Task.join_ok(move srv) }
+                let port = port_ch.recv()?
+                assert port > 0u16
+                let err_msg = try {
+                    let c = Client.connect("tls://127.0.0.1:${port}", .Some("no-downgrade-test"))?
+                    c.close()
+                    ""
+                } catch {
+                    NatsError.Tls { message } => message,
+                    _ => ?,
+                }
+                assert err_msg.contains("does not advertise TLS")
+            }
+        }
+    }
+}

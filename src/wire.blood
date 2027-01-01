@@ -1,0 +1,676 @@
+namespace nats
+
+@derive(Eq, Show)
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq)
+pub struct Message {
+    pub subject: str,
+    pub sid: str,
+    pub reply_to: Option<str>,
+    pub status: Option<u64>,
+    pub status_desc: Option<str>,
+    pub headers: Vec<Header>,
+    pub payload: Vec<u8>,
+}
+
+pub fn Message.header(m: Message, name: str) -> Option<str> {
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Message.headers_for(m: Message, name: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for h in m.headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            out.push(h.value.clone())
+        }
+    }
+    out
+}
+
+pub fn Message.payload_text(m: Message) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(m.payload.view_of())?
+}
+
+@derive(Eq, Show)
+pub struct ServerInfo {
+    pub server_id: str,
+    pub server_name: str,
+    pub version: str,
+    pub proto: u64,
+    pub headers: bool,
+    pub max_payload: u64,
+    pub jetstream: bool,
+    pub client_id: u64,
+    pub tls_required: bool = false,
+    pub tls_available: bool = false,
+}
+
+pub struct ConnectOptions {
+    pub name: Option<str> = .None,
+    pub user: Option<str> = .None,
+    pub pass: Option<str> = .None,
+    pub auth_token: Option<str> = .None,
+    pub tls_required: bool = false,
+    pub verbose: bool = false,
+    pub pedantic: bool = false,
+    pub headers: bool = true,
+    pub no_responders: bool = true,
+}
+
+pub struct ParsedHeaders {
+    pub status: Option<u64>,
+    pub description: Option<str>,
+    pub headers: Vec<Header>,
+}
+
+pub enum ServerFrame {
+    Info(ServerInfo),
+    Msg(Message),
+    Ping,
+    Pong,
+    Ok,
+    Err(str),
+}
+
+pub fn parse_server_info(json_bytes: [u8]) -> ServerInfo fails { NatsError } {
+    let doc = try { std.json.Doc.parse_bytes(json_bytes)? } catch {
+        std.json.Bad { .. } => fail NatsError.Json { message: "invalid INFO JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail NatsError.Json { message: "INFO payload is not a JSON object" }
+    }
+    let server_id = opt_doc_str(root, "server_id") ?? ""
+    let server_name = opt_doc_str(root, "server_name") ?? ""
+    let version = opt_doc_str(root, "version") ?? ""
+    let proto = opt_doc_u64(root, "proto") ?? 0u64
+    let headers = opt_doc_bool(root, "headers") ?? false
+    let max_payload = opt_doc_u64(root, "max_payload") ?? 1048576u64
+    let jetstream = opt_doc_bool(root, "jetstream") ?? false
+    let client_id = opt_doc_u64(root, "client_id") ?? 0u64
+    let tls_required = opt_doc_bool(root, "tls_required") ?? false
+    let tls_available = opt_doc_bool(root, "tls_available") ?? false
+    ServerInfo {
+        server_id,
+        server_name,
+        version,
+        proto,
+        headers,
+        max_payload,
+        jetstream,
+        client_id,
+        tls_required,
+        tls_available,
+    }
+}
+
+priv fn opt_doc_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn opt_doc_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn opt_doc_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+pub fn validate_header_name(name: str) fails { NatsError } {
+    if name.is_empty() {
+        fail NatsError.Protocol { message: "NATS header name cannot be empty" }
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        // Printable ASCII excluding whitespace and ':' (58).
+        if b < 33u8 || b > 126u8 || b == 58u8 {
+            fail NatsError.Protocol { message: "invalid character in NATS header name" }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn validate_header_value(value: str) fails { NatsError } {
+    let i: u64 = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail NatsError.Protocol { message: "NATS header value must not contain CR, LF, or NUL" }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn validate_wire_token(tok: str, label: str) fails { NatsError } {
+    if tok.is_empty() {
+        fail NatsError.Protocol { message: "NATS ${label} cannot be empty" }
+    }
+    let i: u64 = 0u64
+    while i < tok.len() {
+        let b = tok.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail NatsError.Protocol { message: "invalid whitespace or control byte in NATS ${label}" }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn encode_headers(headers: Vec<Header>) -> std.bytes.Bytes fails { NatsError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("NATS/1.0\r\n")
+    for h in headers {
+        validate_header_name(h.name)?
+        validate_header_value(h.value)?
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+pub fn decode_headers(raw: [u8]) -> ParsedHeaders fails { NatsError } {
+    let text = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => fail NatsError.Protocol { message: "non-UTF8 NATS headers" },
+    }
+    let lines = text.split("\r\n")
+    if lines.len() == 0u64 {
+        fail NatsError.Protocol { message: "empty NATS header block" }
+    }
+    let first = lines[0u64].trim()
+    if !first.starts_with("NATS/1.0") {
+        fail NatsError.Protocol { message: "unexpected NATS header preamble: ${first}" }
+    }
+    let status: Option<u64> = .None
+    let description: Option<str> = .None
+    if first.len() > 8u64 {
+        let rest_view: view str = first[8u64..first.len()]
+        let rest = rest_view.to_owned().trim()
+        if !rest.is_empty() {
+            let code_str = ""
+            let desc_str: Option<str> = .None
+            let found_sp: Option<u64> = try { .Some(rest.find(" ")?) } catch { NotFound => .None }
+            match found_sp {
+                .Some(idx) => {
+                    let c_view: view str = rest[0u64..idx]
+                    code_str = c_view.to_owned()
+                    let d_view: view str = rest[(idx + 1u64)..rest.len()]
+                    let d = d_view.to_owned().trim()
+                    if !d.is_empty() {
+                        desc_str = .Some(d)
+                    }
+                },
+                .None => {
+                    code_str = rest
+                },
+            }
+            let code = try { std.num.parse_u64(code_str)? } catch {
+                std.Malformed { .. } => fail NatsError.Protocol { message: "invalid NATS status code: ${code_str}" },
+                std.Overflow { .. } => fail NatsError.Protocol { message: "overflow NATS status code: ${code_str}" },
+            }
+            status = .Some(code)
+            description = desc_str
+        }
+    }
+    let headers = Vec.new<Header>()
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        if !line.is_empty() {
+            let colon: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound => .None }
+            match colon {
+                .Some(idx) => {
+                    let k_view: view str = line[0u64..idx]
+                    let v_view: view str = line[(idx + 1u64)..line.len()]
+                    headers.push(Header {
+                        name: k_view.to_owned().trim(),
+                        value: v_view.to_owned().trim(),
+                    })
+                },
+                .None => {
+                    fail NatsError.Protocol { message: "malformed NATS header line: ${line}" }
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    ParsedHeaders { status, description, headers }
+}
+
+pub fn encode_connect(opts: ConnectOptions) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("verbose", opts.verbose)
+    w.field_bool("pedantic", opts.pedantic)
+    w.field_bool("tls_required", opts.tls_required)
+    w.field_str("lang", "blood")
+    w.field_str("version", VERSION)
+    w.field_u64("protocol", 1u64)
+    w.field_bool("echo", true)
+    w.field_bool("headers", opts.headers)
+    w.field_bool("no_responders", opts.no_responders)
+    if opts.name is .Some(n) {
+        w.field_str("name", n)
+    }
+    if opts.user is .Some(u) {
+        w.field_str("user", u)
+    }
+    if opts.pass is .Some(p) {
+        w.field_str("pass", p)
+    }
+    if opts.auth_token is .Some(t) {
+        w.field_str("auth_token", t)
+    }
+    w.end_object()
+    let json_bytes = w.finish_bytes()
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("CONNECT ")
+    out.push_bytes(json_bytes.view_of())
+    out.push_str("\r\n")
+    out
+}
+
+pub fn encode_pub(
+    subject: str,
+    reply_to: Option<str>,
+    headers: Vec<Header>,
+    payload: [u8],
+) -> std.bytes.Bytes fails { NatsError } {
+    validate_wire_token(subject, "subject")?
+    if reply_to is .Some(r) {
+        validate_wire_token(r, "reply_to")?
+    }
+    let out = std.bytes.Bytes.new()
+    if headers.is_empty() {
+        out.push_str("PUB ")
+        out.push_str(subject)
+        if reply_to is .Some(r) {
+            out.push_str(" ")
+            out.push_str(r)
+        }
+        out.push_str(" ")
+        out.push_u64(payload.len)
+        out.push_str("\r\n")
+        out.push_bytes(payload)
+        out.push_str("\r\n")
+    } else {
+        let hdr_bytes = encode_headers(headers)?
+        let hdr_len = hdr_bytes.len()
+        let total_len = hdr_len + payload.len
+        out.push_str("HPUB ")
+        out.push_str(subject)
+        if reply_to is .Some(r) {
+            out.push_str(" ")
+            out.push_str(r)
+        }
+        out.push_str(" ")
+        out.push_u64(hdr_len)
+        out.push_str(" ")
+        out.push_u64(total_len)
+        out.push_str("\r\n")
+        out.push_bytes(hdr_bytes.view_of())
+        out.push_bytes(payload)
+        out.push_str("\r\n")
+    }
+    out
+}
+
+pub fn encode_sub(subject: str, queue: Option<str>, sid: str) -> std.bytes.Bytes fails { NatsError } {
+    validate_wire_token(subject, "subject")?
+    if queue is .Some(q) {
+        validate_wire_token(q, "queue")?
+    }
+    validate_wire_token(sid, "sid")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("SUB ")
+    out.push_str(subject)
+    if queue is .Some(q) {
+        out.push_str(" ")
+        out.push_str(q)
+    }
+    out.push_str(" ")
+    out.push_str(sid)
+    out.push_str("\r\n")
+    out
+}
+
+pub fn encode_unsub(sid: str, max_msgs: Option<u64>) -> std.bytes.Bytes fails { NatsError } {
+    validate_wire_token(sid, "sid")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("UNSUB ")
+    out.push_str(sid)
+    if max_msgs is .Some(n) {
+        out.push_str(" ")
+        out.push_u64(n)
+    }
+    out.push_str("\r\n")
+    out
+}
+
+pub fn encode_ping() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("PING\r\n")
+    out
+}
+
+pub fn encode_pong() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("PONG\r\n")
+    out
+}
+
+pub struct FrameDecoder {
+    buf: std.bytes.Bytes,
+    pos: u64,
+}
+
+pub fn FrameDecoder.new() -> FrameDecoder {
+    FrameDecoder {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        pos: 0u64,
+    }
+}
+
+pub fn FrameDecoder.push(mut d: FrameDecoder, data: [u8]) {
+    d.buf.push_bytes(data)
+}
+
+pub fn FrameDecoder.remaining_len(d: FrameDecoder) -> u64 {
+    if d.pos >= d.buf.len() {
+        0u64
+    } else {
+        d.buf.len() - d.pos
+    }
+}
+
+priv fn FrameDecoder.compact(mut d: FrameDecoder) {
+    if d.pos == 0u64 {
+        return
+    }
+    let total = d.buf.len()
+    if d.pos >= total {
+        d.buf.clear()
+        d.pos = 0u64
+        return
+    }
+    // Compact when consumed prefix is sizable.
+    if d.pos >= 4096u64 && d.pos * 2u64 >= total {
+        let rem = total - d.pos
+        let next = std.bytes.Bytes.with_capacity(rem + 1024u64)
+        next.push_bytes(d.buf.view_of()[d.pos..total])
+        d.buf = next
+        d.pos = 0u64
+    }
+}
+
+priv fn find_crlf(bs: [u8], start: u64) -> Option<u64> {
+    if bs.len < 2u64 || start + 1u64 >= bs.len {
+        return .None
+    }
+    let i = start
+    while i + 1u64 < bs.len {
+        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_u64_strict(s: str, label: str) -> u64 fails { NatsError } {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => fail NatsError.Protocol { message: "invalid ${label}: ${s}" },
+        std.Overflow { .. } => fail NatsError.Protocol { message: "overflow ${label}: ${s}" },
+    }
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = s.split(" ")
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn FrameDecoder.next_frame(mut d: FrameDecoder) -> Option<ServerFrame> fails { NatsError } {
+    let slice = d.buf.view_of()
+    let crlf_opt = find_crlf(slice, d.pos)
+    let .Some(crlf) = crlf_opt else { return .None }
+
+    let line = try { std.text.from_utf8_slice(slice[d.pos..crlf])? } catch {
+        std.Malformed { .. } => fail NatsError.Protocol { message: "non-UTF8 NATS control line" },
+    }
+    let body_start = crlf + 2u64
+
+    if line == "PING" {
+        d.pos = body_start
+        d.compact()
+        return .Some(.Ping)
+    }
+    if line == "PONG" {
+        d.pos = body_start
+        d.compact()
+        return .Some(.Pong)
+    }
+    if line == "+OK" {
+        d.pos = body_start
+        d.compact()
+        return .Some(.Ok)
+    }
+    if line.starts_with("-ERR") {
+        let msg = if line.len() > 4u64 {
+            let v: view str = line[4u64..line.len()]
+            v.to_owned().trim()
+        } else {
+            ""
+        }
+        d.pos = body_start
+        d.compact()
+        return .Some(.Err(msg))
+    }
+    if line.starts_with("INFO ") {
+        let info = parse_server_info(slice[(d.pos + 5u64)..crlf])?
+        d.pos = body_start
+        d.compact()
+        return .Some(.Info(info))
+    }
+    if line.starts_with("MSG ") {
+        let parts = split_ws(line)
+        // MSG <subject> <sid> [reply-to] <#bytes>
+        if parts.len() != 4u64 && parts.len() != 5u64 {
+            fail NatsError.Protocol { message: "malformed MSG line: ${line}" }
+        }
+        let subject = parts[1u64].clone()
+        let sid = parts[2u64].clone()
+        let reply_to: Option<str> = if parts.len() == 5u64 { .Some(parts[3u64].clone()) } else { .None }
+        let len_tok = if parts.len() == 5u64 { parts[4u64].clone() } else { parts[3u64].clone() }
+        let payload_len = parse_u64_strict(len_tok, "MSG byte count")?
+        let frame_end = body_start + payload_len + 2u64
+        if slice.len < frame_end {
+            return .None
+        }
+        if slice[body_start + payload_len] != 13u8 || slice[body_start + payload_len + 1u64] != 10u8 {
+            fail NatsError.Protocol { message: "missing CRLF after MSG payload" }
+        }
+        let payload = slice[body_start..(body_start + payload_len)].to_vec()
+        d.pos = frame_end
+        d.compact()
+        return .Some(.Msg(Message {
+            subject,
+            sid,
+            reply_to,
+            status: .None,
+            status_desc: .None,
+            headers: Vec.new<Header>(),
+            payload,
+        }))
+    }
+    if line.starts_with("HMSG ") {
+        let parts = split_ws(line)
+        // HMSG <subject> <sid> [reply-to] <#hdr-bytes> <#total-bytes>
+        if parts.len() != 5u64 && parts.len() != 6u64 {
+            fail NatsError.Protocol { message: "malformed HMSG line: ${line}" }
+        }
+        let subject = parts[1u64].clone()
+        let sid = parts[2u64].clone()
+        let reply_to: Option<str> = if parts.len() == 6u64 { .Some(parts[3u64].clone()) } else { .None }
+        let hdr_len_tok = if parts.len() == 6u64 { parts[4u64].clone() } else { parts[3u64].clone() }
+        let total_len_tok = if parts.len() == 6u64 { parts[5u64].clone() } else { parts[4u64].clone() }
+        let hdr_len = parse_u64_strict(hdr_len_tok, "HMSG header count")?
+        let total_len = parse_u64_strict(total_len_tok, "HMSG total count")?
+        if hdr_len > total_len {
+            fail NatsError.Protocol { message: "HMSG header length exceeds total length" }
+        }
+        let frame_end = body_start + total_len + 2u64
+        if slice.len < frame_end {
+            return .None
+        }
+        if slice[body_start + total_len] != 13u8 || slice[body_start + total_len + 1u64] != 10u8 {
+            fail NatsError.Protocol { message: "missing CRLF after HMSG payload" }
+        }
+        let parsed = decode_headers(slice[body_start..(body_start + hdr_len)])?
+        let payload = slice[(body_start + hdr_len)..(body_start + total_len)].to_vec()
+        d.pos = frame_end
+        d.compact()
+        return .Some(.Msg(Message {
+            subject,
+            sid,
+            reply_to,
+            status: parsed.status,
+            status_desc: parsed.description,
+            headers: parsed.headers,
+            payload,
+        }))
+    }
+    fail NatsError.Protocol { message: "unexpected NATS frame: ${line}" }
+}
+
+test "decode headers with status and fields" {
+    let raw = "NATS/1.0 404 No Messages\r\nNats-Stream: EVENTS\r\nNats-Sequence: 4711\r\n\r\n"
+    let parsed = decode_headers(std.bytes.of_str(raw).view_of())?
+    assert parsed.status == .Some(404u64)
+    assert parsed.description == .Some("No Messages")
+    assert parsed.headers.len() == 2u64
+    assert parsed.headers[0u64].name == "Nats-Stream"
+    assert parsed.headers[0u64].value == "EVENTS"
+    assert parsed.headers[1u64].name == "Nats-Sequence"
+    assert parsed.headers[1u64].value == "4711"
+}
+
+test "frame decoder parses INFO PING MSG and HMSG across partial chunks" {
+    let d = FrameDecoder.new()
+    let raw = "INFO {\"server_id\":\"S1\",\"version\":\"2.15.3\",\"proto\":1,\"headers\":true,\"max_payload\":1048576,\"jetstream\":true,\"client_id\":7}\r\nPING\r\nMSG a.b 1 reply.1 5\r\nhello\r\n"
+    let bs = std.bytes.of_str(raw)
+    // Feed in small chunks to test reassembly.
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let end = std.num.min(i + 7u64, bs.len())
+        d.push(bs.view_of()[i..end])
+        i = end
+    }
+    let f1 = d.next_frame()?
+    let .Some(.Info(info)) = f1 else { assert false; return }
+    assert info.server_id == "S1"
+    assert info.version == "2.15.3"
+    assert info.headers
+    assert info.jetstream
+    assert info.client_id == 7u64
+
+    let f2 = d.next_frame()?
+    assert f2 is .Some(.Ping)
+
+    let f3 = d.next_frame()?
+    let .Some(.Msg(m)) = f3 else { assert false; return }
+    assert m.subject == "a.b"
+    assert m.sid == "1"
+    assert m.reply_to == .Some("reply.1")
+    assert m.payload_text()? == "hello"
+    assert d.next_frame()? is .None
+}
+
+test "frame decoder parses HMSG with headers and status" {
+    let d = FrameDecoder.new()
+    let hdr = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 3\r\n\r\n"
+    let hlen = hdr.len()
+    let line = "HMSG _INBOX.1 2 ${hlen} ${hlen}\r\n${hdr}\r\n"
+    d.push(std.bytes.of_str(line).view_of())
+    let f = d.next_frame()?
+    let .Some(.Msg(m)) = f else { assert false; return }
+    assert m.status == .Some(100u64)
+    assert m.status_desc == .Some("Idle Heartbeat")
+    assert m.header("nats-last-consumer") == .Some("3")
+    assert m.payload.len() == 0u64
+}
+
+test "encode_pub emits PUB and HPUB" {
+    let plain = encode_pub("orders.created", .None, Vec.new<Header>(), std.bytes.of_str("hi").view_of())?
+    assert plain.to_str()? == "PUB orders.created 2\r\nhi\r\n"
+
+    let hdrs = Vec.new<Header>()
+    hdrs.push(Header { name: "Nats-Msg-Id", value: "id-1" })
+    let with_hdr = encode_pub("orders.created", .Some("_INBOX.1"), hdrs, std.bytes.of_str("hi").view_of())?
+    let expected_hdr = "NATS/1.0\r\nNats-Msg-Id: id-1\r\n\r\n"
+    let hlen = expected_hdr.len()
+    let tlen = hlen + 2u64
+    assert with_hdr.to_str()? == "HPUB orders.created _INBOX.1 ${hlen} ${tlen}\r\n${expected_hdr}hi\r\n"
+}
+
+test "encode_headers rejects CRLF injection and invalid names" {
+    let bad_val = Vec.new<Header>()
+    bad_val.push(Header { name: "Nats-Schedule-Time-Zone", value: "UTC\r\nNats-Schedule-Target: evil" })
+    let ok_val = try { let _ = encode_headers(bad_val)?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !ok_val
+
+    let bad_lf = Vec.new<Header>()
+    bad_lf.push(Header { name: "X-Test", value: "a\nb" })
+    let ok_lf = try { let _ = encode_headers(bad_lf)?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !ok_lf
+
+    let bad_name = Vec.new<Header>()
+    bad_name.push(Header { name: "Bad:Name", value: "ok" })
+    let ok_name = try { let _ = encode_headers(bad_name)?; true } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !ok_name
+
+    let bad_subj = try {
+        let _ = encode_pub("a b", .None, Vec.new<Header>(), Vec.new<u8>().view_of())?
+        true
+    } catch {
+        NatsError.Protocol { .. } => false,
+        _ => ?,
+    }
+    assert !bad_subj
+}

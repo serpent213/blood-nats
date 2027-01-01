@@ -1,0 +1,42 @@
+namespace nats
+
+pub const VERSION: str = "0.1.0"
+
+pub enum NatsError {
+    Io { message: str },
+    Tls { message: str },
+    Protocol { message: str },
+    Server { message: str },
+    Closed,
+    Timeout,
+    NoResponders,
+    Json { message: str },
+    JetStream { code: u64, err_code: u64, description: str },
+    NotFound,
+    InvalidUrl { message: str },
+}
+
+pub fn NatsError.message(e: NatsError) -> str {
+    match e {
+        .Io { message } => "io error: ${message}",
+        .Tls { message } => "tls error: ${message}",
+        .Protocol { message } => "protocol error: ${message}",
+        .Server { message } => "server error: ${message}",
+        .Closed => "connection closed",
+        .Timeout => "timeout",
+        .NoResponders => "no responders",
+        .Json { message } => "json error: ${message}",
+        .JetStream { code, err_code, description } =>
+            "jetstream error ${code} (${err_code}): ${description}",
+        .NotFound => "not found",
+        .InvalidUrl { message } => "invalid url: ${message}",
+    }
+}
+
+pub fn version() -> str {
+    VERSION
+}
+
+test "version returns semver" {
+    assert version() == "0.1.0"
+}
