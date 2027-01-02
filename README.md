@@ -113,24 +113,18 @@ priv fn run() needs {
 
 ## Testing
 
-Unit tests and mock-server TLS tests run offline with no external broker:
+Run the same checks as CI from the repository root.
 
 ```sh
-blood check
-blood lint
-blood test
+nix develop --command precommit
 ```
 
-To also run the live JetStream KV integration test against a running `nats-server -js`:
+Inside `nix develop`, `precommit` runs `nix flake check` (package build, type checks, lint, unit and mock TLS tests), then `test-live`. Run `test-live` on its own to repeat the Blood suite with the live NATS tests enabled and verdict caching disabled. It starts a disposable JetStream server on a free loopback port and removes its data on exit.
+
+For an offline run with Blood alone, use `blood check && blood lint && blood test`. To use an existing test broker with JetStream enabled, run
 
 ```sh
 NATS_URL=nats://127.0.0.1:4222 NATS_LIVE_TEST=1 BLOOD_NO_VERDICT_CACHE=1 blood test
-```
-
-With Nix (`blood-nix`):
-
-```sh
-nix flake check
 ```
 
 ## License

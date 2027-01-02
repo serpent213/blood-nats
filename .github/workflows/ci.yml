@@ -14,18 +14,5 @@ jobs:
       - uses: cachix/install-nix-action@v31
         with:
           nix_path: nixpkgs=channel:nixpkgs-unstable
-      - name: Nix check (blood check, lint, unit & mock-TLS tests)
-        run: nix flake check --print-build-logs
-      - name: Live NATS JetStream & KV tests
-        run: |
-          nix develop --command bash -euo pipefail -c '
-            TMPJS="$(mktemp -d)"
-            nats-server -a 127.0.0.1 -p 14222 -js -sd "$TMPJS" >"$TMPJS/nats.log" 2>&1 &
-            NATS_PID=$!
-            trap "kill $NATS_PID 2>/dev/null || true; rm -rf $TMPJS" EXIT
-            for _ in $(seq 1 40); do
-              if nats --server nats://127.0.0.1:14222 stream ls >/dev/null 2>&1; then break; fi
-              sleep 0.1
-            done
-            NATS_URL="nats://127.0.0.1:14222" NATS_LIVE_TEST=1 BLOOD_NO_VERDICT_CACHE=1 blood test
-          '
+      - name: Check package and run live NATS tests
+        run: nix develop --command precommit
