@@ -208,3 +208,50 @@ test "live request ignores uncorrelated -ERR and failed write retires transport"
         assert closed
     }
 }
+
+test "TCP connect skips a refused address and tries the next one" {
+    provide { std.sys.Host } {
+        let loopback = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(loopback, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addrs = Vec.new<std.sys.SocketAddr>()
+        addrs.push(loopback)
+        addrs.push(std.sys.SocketAddr.parse_ip("127.0.0.1", port)?)
+        let fd = connect_tcp(addrs, "loopback")?
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+test "live publish checks payload plus encoded headers and keeps the connection usable" {
+    provide { std.sys.Host, tls.Unaudited } {
+        if std.sys.Env.var("NATS_LIVE_TEST") != .Some("1") { return }
+        let url = std.sys.Env.var("NATS_URL") ?? "nats://127.0.0.1:4222"
+        let c = Client.connect(url)?
+        defer c.close()
+        let subject = c.new_inbox()
+        let sid = c.subscribe(subject, .None)?
+        c.info.max_payload = 20u64
+        let plain = try {
+            c.publish(subject, std.bytes.of_str("123456789012345678901").view_of())?
+            false
+        } catch {
+            NatsError.Protocol { message } => message.contains("21 bytes, server limit 20 bytes"),
+            e => fail e,
+        }
+        assert plain
+        // NATS/1.0, X: y and the blank line take 18 bytes including CRLFs.
+        let headers = Vec.new<Header>()
+        headers.push(Header { name: "X", value: "y" })
+        let with_headers = try {
+            c.publish_with(subject, .None, headers, std.bytes.of_str("abc").view_of())?
+            false
+        } catch {
+            NatsError.Protocol { message } => message.contains("21 bytes, server limit 20 bytes"),
+            e => fail e,
+        }
+        assert with_headers
+        c.publish_with(subject, .None, headers, std.bytes.of_str("ok").view_of())?
+        assert c.next_msg_for_sid(sid)?.payload_text()? == "ok"
+    }
+}

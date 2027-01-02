@@ -362,11 +362,18 @@ pub fn encode_connect(opts: ConnectOptions) -> std.bytes.Bytes {
     out
 }
 
+priv fn check_publish_size(size: u64, max_payload: u64) fails { NatsError } {
+    if max_payload > 0u64 && size > max_payload {
+        fail NatsError.Protocol { message: "payload too large (${size} bytes, server limit ${max_payload} bytes)" }
+    }
+}
+
 pub fn encode_pub(
     subject: str,
     reply_to: Option<str>,
     headers: Vec<Header>,
     payload: [u8],
+    max_payload: u64 = 0u64,
 ) -> std.bytes.Bytes fails { NatsError } {
     validate_wire_token(subject, "subject")?
     if reply_to is .Some(r) {
@@ -374,6 +381,7 @@ pub fn encode_pub(
     }
     let out = std.bytes.Bytes.new()
     if headers.is_empty() {
+        check_publish_size(payload.len, max_payload)?
         out.push_str("PUB ")
         out.push_str(subject)
         if reply_to is .Some(r) {
@@ -389,6 +397,7 @@ pub fn encode_pub(
         let hdr_bytes = encode_headers(headers)?
         let hdr_len = hdr_bytes.len()
         let total_len = hdr_len + payload.len
+        check_publish_size(total_len, max_payload)?
         out.push_str("HPUB ")
         out.push_str(subject)
         if reply_to is .Some(r) {

@@ -368,12 +368,14 @@ priv fn parse_port(s: str, safe_raw: str) -> u16 fails { NatsError } {
     n.to_u16()
 }
 
-priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { NatsError } {
+priv fn resolve_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { NatsError } {
     let parsed: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch {
         std.Malformed { .. } => .None,
     }
     if parsed is .Some(addr) {
-        return addr
+        let addrs = Vec.new<std.sys.SocketAddr>()
+        addrs.push(addr)
+        return addrs
     }
     let hosts = try { std.sys.Dns.resolve(host)? } catch {
         _ => fail NatsError.InvalidUrl { message: "DNS resolution failed for ${host}" },
@@ -384,7 +386,31 @@ priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys
     if addrs.is_empty() {
         fail NatsError.InvalidUrl { message: "no addresses resolved for ${host}" }
     }
-    addrs[0u64]
+    addrs
+}
+
+// Share the TCP deadline so even a silent first address leaves time for the rest.
+priv fn connect_tcp(
+    addrs: Vec<std.sys.SocketAddr>,
+    safe_url: str,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { NatsError } {
+    let deadline = saturating_add_u64(std.sys.Clock.now(), DEFAULT_IO_TIMEOUT_NS)
+    let remaining = addrs.len()
+    for addr in addrs {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail NatsError.Timeout }
+        let ns = (deadline - now) / remaining
+        let timeout = std.os.Timespec {
+            sec: (ns / 1000000000u64).to_i64(),
+            nsec: (ns % 1000000000u64).to_i64(),
+        }
+        let fd: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(timeout))?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if move fd is .Some(sock) { return move sock }
+        remaining = remaining - 1u64
+    }
+    fail NatsError.Io { message: "connect failed to ${safe_url}" }
 }
 
 priv const DEFAULT_IO_TIMEOUT_NS: u64 = 5000000000u64
@@ -662,11 +688,8 @@ pub fn Client.connect_with_options(
 ) -> Client needs { std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { NatsError } {
     let ep = parse_url(url)?
     let safe_url = redact_url(url)
-    let addr = resolve_addr(ep.host, ep.port)?
-    let connect_timeout = std.os.Timespec { sec: 5i64, nsec: 0i64 }
-    let fd = try { std.sys.Net.connect(addr, .Some(connect_timeout))? } catch {
-        std.sys.IoError { .. } => fail NatsError.Io { message: "connect failed to ${safe_url}" },
-    }
+    let addrs = resolve_addrs(ep.host, ep.port)?
+    let fd = connect_tcp(addrs, safe_url)?
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, true)?
         true
@@ -1212,7 +1235,7 @@ pub fn Client.publish_with(
     headers: Vec<Header>,
     payload: [u8],
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NatsError } {
-    let frame = encode_pub(subject, reply_to, headers, payload)?
+    let frame = encode_pub(subject, reply_to, headers, payload, c.info.max_payload)?
     c.write_all(frame.view_of())?
 }
 

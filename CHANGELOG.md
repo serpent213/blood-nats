@@ -4,6 +4,11 @@ All notable changes to `blood-nats` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2027-01-02
+
+- Try resolved addresses in order within one five-second TCP connection timeout.
+- Reject oversized publications locally with `NatsError.Protocol`. The server's `max_payload` limit includes encoded headers.
+
 ## [0.1.5] - 2027-01-02
 
 - Renamed `decode_headers_lenient` to `decode_headers`. It still preserves valid headers and reports the first malformed line in `header_error`.
